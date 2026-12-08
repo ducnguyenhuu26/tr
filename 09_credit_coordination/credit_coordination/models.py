@@ -1,0 +1,54 @@
+from __future__ import annotations
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+class TheoryResidualMLP(nn.Module):
+    """Fixed-width scaled residual chain; label-conditioned stem is outside analyzed blocks."""
+    def __init__(self, depth: int, width: int = 128, input_dim: int = 3072, classes: int = 10, eps: float = 1e-5):
+        super().__init__()
+        if depth < 1 or width < 2: raise ValueError("depth must be >=1 and width >=2")
+        self.depth,self.width,self.eps=depth,width,eps
+        self.stem=nn.Linear(input_dim,width)
+        self.label=nn.Embedding(classes,width)
+        self.norms=nn.ModuleList([nn.LayerNorm(width,elementwise_affine=False,eps=eps) for _ in range(depth)])
+        self.blocks=nn.ModuleList([nn.Linear(width,width,bias=False) for _ in range(depth)])
+    def forward_chain(self,x:torch.Tensor,y:torch.Tensor,detach_between:bool=False):
+        h=self.stem(x.flatten(1))+self.label(y)
+        outs=[]
+        for norm,block in zip(self.norms,self.blocks):
+            source=h.detach() if detach_between else h
+            h=h+F.gelu(block(norm(source)))/self.depth
+            outs.append(h)
+        return outs
+    def goodness(self,h:torch.Tensor)->torch.Tensor:
+        return h.square().sum(-1)
+    def margins(self,x:torch.Tensor,y_pos:torch.Tensor,y_neg:torch.Tensor,detach_between:bool=False):
+        hp=self.forward_chain(x,y_pos,detach_between)
+        hn=self.forward_chain(x,y_neg,detach_between)
+        return [self.goodness(a)-self.goodness(b) for a,b in zip(hp,hn)],hp,hn
+    def candidate_scores(self,x:torch.Tensor,chunk_size:int=128)->torch.Tensor:
+        """Mean goodness per candidate label, evaluated in bounded chunks."""
+        device=x.device; classes=self.label.num_embeddings; scores=[]
+        for start in range(0,classes,chunk_size):
+            labels=torch.arange(start,min(start+chunk_size,classes),device=device)
+            xx=x[:,None].expand(-1,len(labels),*x.shape[1:]).reshape(-1,*x.shape[1:])
+            yy=labels[None,:].expand(x.shape[0],-1).reshape(-1)
+            outs=self.forward_chain(xx,yy)
+            scores.append(torch.stack([self.goodness(h) for h in outs]).mean(0).reshape(x.shape[0],-1))
+        return torch.cat(scores,dim=1)
+
+class CircleBlock(nn.Module):
+    def __init__(self, weight:torch.Tensor):
+        super().__init__(); self.weight=nn.Parameter(weight.clone())
+    def forward(self,z,y,L): return z+self.weight@y/L
+
+def make_circle(depth:int,device="cpu",dtype=torch.float64):
+    if depth < 2: raise ValueError("circle depth must be at least 2")
+    z0=torch.tensor([1.,0.],device=device,dtype=dtype); blocks=[]; zs=[z0]
+    for j in range(1,depth+1):
+        z=torch.tensor([torch.cos(torch.tensor(2*torch.pi*j/depth,dtype=dtype)),torch.sin(torch.tensor(2*torch.pi*j/depth,dtype=dtype))],device=device,dtype=dtype)
+        W=depth*(z-zs[-1]).unsqueeze(1).expand(2,2).clone()
+        blocks.append(CircleBlock(W)); zs.append(z)
+    return blocks,zs
+

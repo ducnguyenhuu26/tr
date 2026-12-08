@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+09_credit_coordination/results/
+*.pt
+*.pth
+*.npz
+.env
+.DS_Store

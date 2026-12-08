@@ -1,0 +1,14 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": ["ranking_ffa", "threshold_ffa", "aggregate_bp"],
+  "depths": [4, 8, 16, 32, 64],
+  "seeds": [0, 1, 2, 3, 4],
+  "epochs": 50,
+  "width": 128,
+  "batch_size": 128,
+  "lr": 0.001,
+  "threshold": 2.0,
+  "campaign_note": "Core staging placeholder for validation; protocol requires pilot-based extension to 50-100 epochs and predeclared LR grid before paper conclusions."
+}

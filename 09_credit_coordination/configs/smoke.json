@@ -1,0 +1,13 @@
+{
+  "protocol": "smoke",
+  "dataset": "synthetic",
+  "methods": ["ranking_ffa", "threshold_ffa", "aggregate_bp"],
+  "depths": [2],
+  "seeds": [0],
+  "epochs": 1,
+  "width": 8,
+  "batch_size": 16,
+  "lr": 0.001,
+  "smoke_examples": 32,
+  "threshold": 2.0
+}

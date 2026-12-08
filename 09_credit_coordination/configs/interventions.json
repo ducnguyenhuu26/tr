@@ -1,0 +1,14 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": ["ranking_ffa", "aggregate_bp"],
+  "depths": [4, 16, 32],
+  "seeds": [0, 1],
+  "epochs": 10,
+  "width": 128,
+  "batch_size": 128,
+  "lr": 0.001,
+  "threshold": 2.0,
+  "unsupported": ["upstream spectral intervention adapter", "CNN12 locality adapter", "matched-norm HVP curvature sweep"]
+}
