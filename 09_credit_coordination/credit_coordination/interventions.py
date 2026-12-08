@@ -32,7 +32,7 @@ def directional_curvature(task:torch.Tensor,parameters:Sequence[torch.Tensor],di
 
 def evaluate_matched_steps(model,task_fn:Callable[[],torch.Tensor],block_params:Sequence[Sequence[torch.nn.Parameter]],
                            g:TensorBlocks,b:TensorBlocks,reference_lr:float,
-                           multipliers=(0.0,1e-4,1e-3,1e-2,.1,.5,1.,2.),compute_curvature=True):
+                           multipliers=(0.0,1e-4,1e-3,1e-2,.1,.5,1.,2.),compute_curvature=True,seed=0):
     """Same-checkpoint local/oracle finite steps, with complete parameter/buffer/mode/RNG restoration."""
     params=[p for block in block_params for p in block]
     gflat=[x for block in g for x in block]; bflat=[x for block in b for x in block]
@@ -44,12 +44,22 @@ def evaluate_matched_steps(model,task_fn:Callable[[],torch.Tensor],block_params:
     module_state={k:v.detach().clone() for k,v in model.state_dict().items()}; mode=model.training
     cpu_rng=torch.get_rng_state(); cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     base=[p.detach().clone() for p in params]; rows=[]
-    directions={"raw_local":gflat,"matched_norm_oracle":[x for block in oracle for x in block]}
+    generator=torch.Generator(device=params[0].device).manual_seed(int(seed))
+    random_blocks=[]
+    for gj,bj in zip(g,b):
+        noise=[torch.randn(q.shape,dtype=q.dtype,device=q.device,generator=generator) for q in bj]
+        nnorm=_norm(noise); gnorm=_norm(gj)
+        random_blocks.append([(q*(gnorm/nnorm).to(q.dtype) if float(nnorm)>0 else torch.zeros_like(q)) for q in noise])
+    bnorm=_norm(bflat); gnorm=_norm(gflat); global_scale=(gnorm/bnorm) if float(bnorm)>0 else torch.ones_like(bnorm)
+    scalar_task=[q*global_scale.to(q.dtype) for q in bflat] if float(bnorm)>0 else [q.detach().clone() for q in gflat]
+    directions={"raw_local":gflat,"matched_norm_oracle":[x for block in oracle for x in block],"matched_norm_random":[x for block in random_blocks for x in block],"global_scalar_task":scalar_task}
     task_before=float(task_fn().detach())
     curvature={}
     if compute_curvature:
         task=task_fn(); curvature["raw_local"]=directional_curvature(task,params,gflat)
         task=task_fn(); curvature["matched_norm_oracle"]=directional_curvature(task,params,directions["matched_norm_oracle"])
+        task=task_fn(); curvature["matched_norm_random"]=directional_curvature(task,params,directions["matched_norm_random"])
+        task=task_fn(); curvature["global_scalar_task"]=directional_curvature(task,params,directions["global_scalar_task"])
     try:
         with torch.no_grad():
             for name,direction in directions.items():
@@ -58,7 +68,11 @@ def evaluate_matched_steps(model,task_fn:Callable[[],torch.Tensor],block_params:
                     for p,w,v in zip(params,base,direction): p.copy_(w-alpha*v.detach())
                     after=float(task_fn().detach())
                     predicted=alpha*float(sum((q*r).sum() for q,r in zip(bflat,direction)).detach())
-                    rows.append({"direction":name,"alpha":alpha,"alpha_multiplier":float(mult),"task_before":task_before,"task_after":after,"predicted_reduction":predicted,"actual_reduction":task_before-after,"curvature":curvature.get(name),"norm_match_error_max":max(norm_errors,default=0.0),"CUE_small_step_reference":cue if name=="matched_norm_oracle" else None})
+                    if name=="matched_norm_random": direction_error=max((abs(float(_norm(blk_g)-_norm(blk_d))) for blk_g,blk_d in zip(g,random_blocks)),default=0.)
+                    elif name=="global_scalar_task": direction_error=abs(float(_norm(direction)-_norm(gflat)))
+                    elif name=="matched_norm_oracle": direction_error=max(norm_errors,default=0.)
+                    else: direction_error=0.
+                    rows.append({"direction":name,"alpha":alpha,"alpha_multiplier":float(mult),"task_before":task_before,"task_after":after,"predicted_reduction":predicted,"actual_reduction":task_before-after,"curvature":curvature.get(name),"norm_match_error_max":direction_error,"CUE_small_step_reference":cue if name=="matched_norm_oracle" else None})
                     for p,w in zip(params,base): p.copy_(w)
     finally:
         with torch.no_grad():

@@ -165,6 +165,19 @@ def test_matched_norm_zero_task_gradient_falls_back_to_local():
     oracle,errors=matched_norm_directions(local,task)
     assert torch.equal(oracle[0][0],local[0][0]) and errors[0]==0
 
+def test_matched_step_sensitivity_includes_seeded_random_and_scalar_controls():
+    from credit_coordination.interventions import evaluate_matched_steps
+    p=torch.nn.Parameter(torch.tensor([1.,2.],dtype=torch.float64)); model=torch.nn.Module(); model.register_parameter("p",p)
+    def task(): return (p.square()).sum()
+    local=[(torch.tensor([1.,-1.],dtype=torch.float64),)]; task_grad=[(torch.tensor([2.,4.],dtype=torch.float64),)]
+    rows=evaluate_matched_steps(model,task,[[p]],local,task_grad,.1,multipliers=(1.,),compute_curvature=True,seed=7)
+    by_name={r["direction"]:r for r in rows}
+    assert set(by_name)=={"raw_local","matched_norm_oracle","matched_norm_random","global_scalar_task"}
+    assert by_name["matched_norm_random"]["norm_match_error_max"]<1e-10
+    assert by_name["global_scalar_task"]["norm_match_error_max"]<1e-10
+    assert all(math.isfinite(r["curvature"]) for r in rows)
+    assert torch.equal(p.detach(),torch.tensor([1.,2.],dtype=torch.float64))
+
 def test_behavior_config_changes_run_identity():
     cfg={"protocol":"theory_aligned","dataset":"cifar10","methods":["ranking_ffa"],"depths":[4],"seeds":[0],"epochs":3,"width":8,"batch_size":4,"lr":.01,"run_matched_norm":False}
     job=make_jobs(cfg)[0]

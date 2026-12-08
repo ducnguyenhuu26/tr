@@ -1,6 +1,6 @@
 import pytest
 import torch
-from credit_coordination.spectral_v2 import transform_update
+from credit_coordination.spectral_v2 import transform_update,spectral_optimizer_step
 
 
 def test_spectral_update_norm_and_spectrum():
@@ -20,6 +20,18 @@ def test_spectral_rejects_invalid_controls():
     x=torch.ones(2,3)
     with pytest.raises(ValueError): transform_update(x,rho=2)
     with pytest.raises(ValueError): transform_update(x,"truncate",rank=3)
+
+def test_actual_optimizer_delta_is_transformed_and_bias_unchanged():
+    torch.manual_seed(8)
+    a=torch.nn.Conv2d(2,3,3,dtype=torch.float64); b=torch.nn.Conv2d(2,3,3,dtype=torch.float64); b.load_state_dict(a.state_dict())
+    oa=torch.optim.Adam(a.parameters(),lr=.01); ob=torch.optim.Adam(b.parameters(),lr=.01)
+    x=torch.randn(2,2,5,5,dtype=torch.float64); before=a.weight.detach().clone()
+    a(x).square().sum().backward(); b(x).square().sum().backward()
+    oa.step(); spectral_optimizer_step(ob,b.parameters(),rho=1.)
+    da=a.weight.detach()-before; db=b.weight.detach()-before
+    assert torch.allclose(torch.linalg.vector_norm(da),torch.linalg.vector_norm(db),rtol=1e-10,atol=1e-10)
+    assert torch.allclose(a.bias,b.bias)
+    s=torch.linalg.svdvals(db.reshape(3,-1)); assert torch.allclose(s,s.mean().expand_as(s),rtol=1e-10,atol=1e-10)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PENDING_KAGGLE_VERIFICATION: CUDA required")

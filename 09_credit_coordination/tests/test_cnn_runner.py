@@ -1,0 +1,35 @@
+import csv
+import torch
+from credit_coordination.cnn_runner import run
+from credit_coordination.experiments import make_jobs,load_config,execute_job,schedule_jobs
+
+def test_cnn_runner_updates_and_resumes(tmp_path):
+    torch.set_num_threads(1)
+    cfg={"protocol":"smoke","dataset":"synthetic","classes":3,"examples":12,"seed":3,"architecture":"cnn3","width_multiplier":.125,"method":"ranking_ffa","batch_size":4,"lr":.001,"epochs":1}
+    result=run(cfg,tmp_path)
+    assert result["status"]=="ok" and not result["official_test_evaluated"]
+    saved=torch.load(tmp_path/"checkpoint.pt",map_location="cpu",weights_only=False)
+    assert saved["epoch"]==1 and saved["optimizer"]["param_groups"]
+    assert run(cfg,tmp_path,resume=True)["status"]=="ok"
+    with (tmp_path/"training.csv").open(newline="") as f: rows=list(csv.DictReader(f))
+    assert [int(r["epoch"]) for r in rows]==[0,1] and int(rows[-1]["validation_examples"])==3
+
+def test_common_experiment_job_dispatches_registered_cnn(tmp_path):
+    cfg={"protocol":"smoke","dataset":"synthetic","classes":3,"examples":12,"seed":3,"architecture":"cnn3","width_multiplier":.125,"methods":["ranking_ffa"],"depths":[3],"seeds":[3],"epochs":1,"width":8,"batch_size":4,"lr":.001}
+    job=make_jobs(cfg)[0]
+    assert job["architecture"]=="cnn3"
+    job["run_id"]="cnn-integration-test"
+    status=execute_job(job,cfg,None,tmp_path,"cpu")
+    assert status["status"]=="ok" and (tmp_path/"runs"/job["run_id"] / "checkpoint.pt").is_file()
+    from credit_coordination.reporting import report
+    summary=report(tmp_path,tmp_path/"report")
+    assert summary["seed_statistics_rows"]>0
+
+def test_two_cpu_device_workers_claim_and_finish_jobs(tmp_path):
+    torch.set_num_threads(1)
+    cfg={"protocol":"smoke","dataset":"synthetic","classes":3,"examples":12,"architecture":"cnn3","width_multiplier":.0625,"methods":["ranking_ffa"],"depths":[3],"seeds":[4,5],"epochs":1,"width":8,"batch_size":4,"lr":.001,"diagnostic_per_class":1}
+    jobs=make_jobs(cfg)
+    for i,job in enumerate(jobs): job["run_id"]=f"parallel-{i}"
+    statuses=schedule_jobs(jobs,cfg,None,tmp_path,["cpu","cpu"])
+    assert [s["status"] for s in statuses]==["ok","ok"]
+    assert all(not (tmp_path/"runs"/job["run_id"] / "worker.lock").exists() for job in jobs)

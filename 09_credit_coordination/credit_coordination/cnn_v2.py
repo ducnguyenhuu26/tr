@@ -11,12 +11,43 @@ _LAYOUTS={
     "cnn12":([32,32,64,64,128,128,256,256,256,256,256,256],{2,4,6}),
 }
 
+class _LayerNorm2d(nn.Module):
+    def __init__(self,channels): super().__init__(); self.norm=nn.LayerNorm(channels)
+    def forward(self,x): return self.norm(x.permute(0,2,3,1)).permute(0,3,1,2).contiguous()
+
+class _ResidualCNNBlock(nn.Module):
+    def __init__(self,channels,depth):
+        super().__init__(); self.conv=nn.Conv2d(channels,channels,3,padding=1,bias=False); self.norm=_LayerNorm2d(channels); self.scale=1./depth
+    def forward(self,x): return x+torch.nn.functional.gelu(self.norm(self.conv(x)))*self.scale
+
+class _BasicResidualBlock(nn.Module):
+    def __init__(self,in_channels,out_channels,stride=1):
+        super().__init__(); self.conv1=nn.Conv2d(in_channels,out_channels,3,stride=stride,padding=1,bias=False); self.norm1=nn.BatchNorm2d(out_channels); self.conv2=nn.Conv2d(out_channels,out_channels,3,padding=1,bias=False); self.norm2=nn.BatchNorm2d(out_channels)
+        self.skip=nn.Identity() if stride==1 and in_channels==out_channels else nn.Sequential(nn.Conv2d(in_channels,out_channels,1,stride=stride,bias=False),nn.BatchNorm2d(out_channels))
+    def forward(self,x): return torch.relu(self.norm2(self.conv2(torch.relu(self.norm1(self.conv1(x)))))+self.skip(x))
+
 class RankingCNN(nn.Module):
     """One spatial mean-square score per block; overlay is an adaptation."""
-    def __init__(self,arch="cnn3",classes=10,in_channels=3,width_multiplier=1.):
+    def __init__(self,arch="cnn3",classes=10,in_channels=3,width_multiplier=1.,residual_blocks=6):
         super().__init__()
-        if arch not in _LAYOUTS or classes<2: raise ValueError("invalid architecture or class count")
-        widths,pools=_LAYOUTS[arch]; self.classes=classes; self.arch=arch
+        valid=set(_LAYOUTS)|{"residual_cnn","resnet18","resnet56"}
+        if arch not in valid or classes<2: raise ValueError("invalid architecture or class count")
+        self.classes=classes; self.arch=arch
+        if arch=="residual_cnn":
+            if int(residual_blocks)<1: raise ValueError("residual_blocks must be positive")
+            channels=max(4,round(32*width_multiplier)); self.stem=nn.Conv2d(in_channels,channels,3,padding=1); self.blocks=nn.ModuleList([_ResidualCNNBlock(channels,int(residual_blocks)) for _ in range(int(residual_blocks))])
+            self.resnet=False; return
+        if arch in {"resnet18","resnet56"}:
+            base=max(4,round(16*width_multiplier)); self.stem=nn.Sequential(nn.Conv2d(in_channels,base,3,padding=1,bias=False),nn.BatchNorm2d(base),nn.ReLU(inplace=False))
+            repeats=(2,2,2,2) if arch=="resnet18" else (9,9,9)
+            stage_widths=(base,base*2,base*4,base*8) if arch=="resnet18" else (base,base*2,base*4)
+            blocks=[]; current=base
+            for stage,width in enumerate(stage_widths):
+                for idx in range(repeats[stage]):
+                    stride=2 if stage>0 and idx==0 else 1
+                    blocks.append(_BasicResidualBlock(current,width,stride)); current=width
+            self.blocks=nn.ModuleList(blocks); self.resnet=True; self.stage_layout=list(repeats); return
+        widths,pools=_LAYOUTS[arch]; self.resnet=False
         blocks=[]; channels=in_channels
         for i,width in enumerate(widths,1):
             out=max(1,round(width*width_multiplier))
@@ -30,12 +61,22 @@ class RankingCNN(nn.Module):
         flat[:,:self.classes]=torch.nn.functional.one_hot(labels,self.classes).to(x.dtype)
         return flat.reshape_as(x)
     def scores(self,x,labels,horizon=None):
-        h=self.overlay(x,labels); scores=[]; depth=len(self.blocks)
+        return [self.goodness(h) for h in self.forward_chain(x,labels,horizon=horizon)]
+    def forward_chain(self,x,labels,detach_between=False,horizon=None):
+        h=self.overlay(x,labels); outputs=[]; depth=len(self.blocks)
+        if hasattr(self,"stem"): h=self.stem(h)
+        if detach_between: horizon=1
         if horizon is not None and (horizon<1 or depth%horizon): raise ValueError("horizon must divide depth")
         for i,block in enumerate(self.blocks):
-            if horizon is not None and i%horizon==0: h=h.detach()
-            h=block(h); scores.append(h.square().sum(1).mean((1,2)))
-        return scores
+            # A trainable stem belongs to the first local block; boundaries begin
+            # between blocks, never between the input and block zero.
+            if horizon is not None and i>0 and i%horizon==0: h=h.detach()
+            h=block(h); outputs.append(h)
+        return outputs
+    def goodness(self,h): return h.square().sum(1).mean((1,2))
+    def margins(self,x,y_pos,y_neg,detach_between=False):
+        pos=self.forward_chain(x,y_pos,detach_between); neg=self.forward_chain(x,y_neg,detach_between)
+        return [self.goodness(a)-self.goodness(b) for a,b in zip(pos,neg)],pos,neg
     def losses(self,x,y,neg,method="ranking_ffa",horizon=1,threshold=2.):
         if method not in ("ranking_ffa","threshold_ffa","aggregate_bp"): raise ValueError("unknown method")
         group=None if method=="aggregate_bp" else horizon

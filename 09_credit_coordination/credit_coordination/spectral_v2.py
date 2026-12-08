@@ -36,3 +36,14 @@ def transform_update(update: torch.Tensor, mode: str = "interpolate", *, rho: fl
         else:
             target[:rank]=torch.linalg.vector_norm(s)/(rank**.5)
     return ((u*target.unsqueeze(0))@vh).reshape_as(update).to(update.dtype)
+
+@torch.no_grad()
+def spectral_optimizer_step(optimizer, parameters, rho:float):
+    """Advance optimizer once, then transform only convolution-weight deltas."""
+    if not 0 <= rho <= 1: raise ValueError("rho must be in [0, 1]")
+    conv=[p for p in parameters if p.ndim==4 and p.grad is not None]
+    before=[p.detach().clone() for p in conv] if rho else []
+    optimizer.step()
+    for p,old in zip(conv,before):
+        delta=p.detach()-old
+        p.copy_(old+transform_update(delta,rho=rho))

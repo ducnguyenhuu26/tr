@@ -1,4 +1,5 @@
 numpy>=1.24
 matplotlib>=3.7
 pytest>=7
+pillow>=9.0
 # Install torch/torchvision from the active Kaggle image; do not replace its CUDA wheels.

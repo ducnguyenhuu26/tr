@@ -1,8 +1,10 @@
 from __future__ import annotations
-import argparse,csv,hashlib,json,os,platform,random,time,traceback
+import argparse,csv,hashlib,json,os,platform,random,time,traceback,subprocess,sys,threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 import torch
+from itertools import product
 from torch.utils.data import DataLoader,TensorDataset,Subset,Dataset
 from .models import TheoryResidualMLP
 from .objectives import pair_loss,threshold_loss
@@ -25,6 +27,16 @@ def load_config(p):
     missing=required-c.keys()
     if missing: raise ValueError(f"config missing keys: {sorted(missing)}")
     if c["protocol"] not in ("theory_aligned","smoke"): raise ValueError("only theory_aligned and explicit smoke protocols are implemented")
+    valid_methods={"ranking_ffa","threshold_ffa","aggregate_bp","ce_bp","vanilla_ffa_native","symba","layer_collab","lpredsim","deeperforward","sgr"}
+    if not set(c["methods"]).issubset(valid_methods): raise ValueError(f"unknown methods: {sorted(set(c['methods'])-valid_methods)}")
+    architecture_set={"cnn3","cnn6","cnn9","cnn12","residual_cnn","resnet18","resnet56"}
+    if c.get("architecture") is not None and c["architecture"] not in architecture_set: raise ValueError("unknown architecture adapter")
+    if c.get("architectures") is not None and (not c["architectures"] or not set(c["architectures"]).issubset(architecture_set)): raise ValueError("architectures contains an unknown/empty adapter list")
+    if c["dataset"] not in {"synthetic","cifar10","cifar100","tiny_imagenet"}: raise ValueError(f"unknown dataset {c['dataset']}")
+    if c["dataset"] in {"cifar100","tiny_imagenet"} and not (c.get("architecture") or c.get("architectures")):
+        raise ValueError("CIFAR-100 and Tiny ImageNet currently require the CNN architecture adapter")
+    native={"ce_bp","vanilla_ffa_native","symba","layer_collab","lpredsim","deeperforward"}
+    if set(c["methods"])&native and c["dataset"]!="cifar10": raise ValueError("audited pinned native baselines currently support CIFAR-10 only")
     return c
 def config_hash(obj): return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()[:16]
 def behavior_config(config):
@@ -35,13 +47,27 @@ def run_id(c,upstream="unknown",config=None):
 def make_jobs(c):
     scalings=c.get("lr_scalings",["fixed"])
     if any(v not in ("fixed","depth_scaled") for v in scalings): raise ValueError("lr_scalings accepts fixed and depth_scaled")
-    return [dict(protocol=c["protocol"],dataset=c["dataset"],method=m,depth=int(d),seed=int(s),epochs=int(c["epochs"]),width=int(c["width"]),batch_size=int(c["batch_size"]),base_lr=float(c["lr"]),threshold=float(c.get("threshold",2.0)),optimizer="SGD",goodness="sum squared activation",objective="mean-layer aggregate ranking",lr_scaling=scale,data_split=c.get("data_split","official-train stratified 90/10")) for scale in scalings for m in c["methods"] for d in c["depths"] for s in c["seeds"]]
+    jobs=[]
+    architectures=c.get("architectures",[c.get("architecture")])
+    width_multipliers=c.get("width_multipliers",[c.get("width_multiplier",1.0)])
+    horizons=c.get("horizons",[c.get("horizon",1)])
+    spectral_rhos=c.get("spectral_rhos",[c.get("spectral_rho",0.0)])
+    for scale in scalings:
+        for m in c["methods"]:
+            for d in c["depths"]:
+                for s in c["seeds"]:
+                    for architecture,width_multiplier,horizon,rho in product(architectures,width_multipliers,horizons,spectral_rhos):
+                        job=dict(protocol=c["protocol"],dataset=c["dataset"],method=m,depth=int(d),seed=int(s),epochs=int(c["epochs"]),width=int(c["width"]),batch_size=int(c["batch_size"]),base_lr=float(c["lr"]),threshold=float(c.get("threshold",2.0)),optimizer="SGD",goodness="sum squared activation",objective="mean-layer aggregate ranking",lr_scaling=scale,data_split=c.get("data_split","official-train stratified 90/10"))
+                        if architecture:
+                            job.update(architecture=architecture,width_multiplier=float(width_multiplier),horizon=int(horizon),spectral_rho=float(rho),optimizer=c.get("optimizer","SGD"),objective="CNN per-block objective-matched ranking adaptation")
+                        jobs.append(job)
+    return jobs
 def plan_jobs(config_path,out,only_runs=None):
     c=load_config(config_path); jobs=make_jobs(c)
     commit=upstream_commit()
     for j in jobs: j["run_id"]=run_id(j,commit,c)
     if only_runs: jobs=[j for j in jobs if j["run_id"] in set(only_runs.split(","))]
-    out=Path(out); out.mkdir(parents=True,exist_ok=True); (out/"plan.json").write_text(json.dumps({"config":c,"runs":jobs,"unresolved_adapters":["native CNN3/6/9 E7","spectral intervention E5","grouped locality E6","ResNet detached readout adapter E7 optional"],"note":"Theory-aligned residual MLP adaptation; no upstream native training code modified."},indent=2))
+    out=Path(out); out.mkdir(parents=True,exist_ok=True); (out/"plan.json").write_text(json.dumps({"config":c,"runs":jobs,"unresolved_adapters":["native upstream FFA mid-epoch resume hooks","SGR/native CNN/ResNet statistical comparability outside its declared recipe","GPU/CIFAR/Tiny ImageNet execution and multi-GPU runtime verification"],"note":"Run identities include architecture, width, horizon, spectral rho, optimizer, split, seeds and training budget; original MLP job identity remains unchanged when no architecture axis is configured."},indent=2))
     print(f"Planned {len(jobs)} runs")
     for j in jobs: print(f"{j['run_id']} {j['dataset']} {j['method']} L={j['depth']} seed={j['seed']} epochs={j['epochs']}")
     return jobs
@@ -172,6 +198,35 @@ def evaluate_validation(model,loader,negative_labels,device):
     return (correct/n if n else float("nan"),loss_sum/n if n else float("nan"),n)
 
 def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False):
+    if job["method"]=="sgr":
+        from .sgr_runner import run as run_sgr
+        rid=job["run_id"]; rd=Path(out)/"runs"/rid
+        sgr_cfg={**base_config,"run_id":rid,"data_root":data_root,"seed":job["seed"],"architecture":job.get("architecture","cnn3"),"epochs":job["epochs"],"batch_size":job["batch_size"],"lr":job["base_lr"],"width_multiplier":job.get("width_multiplier",base_config.get("width_multiplier",1.0))}
+        began=time.monotonic(); result=run_sgr(sgr_cfg,rd,device,resume,max_hours=max_hours)
+        return {"run_id":rid,"status":result["status"],"error":None,"runtime_sec":time.monotonic()-began,"step":result["completed_epochs"],"completed_epochs":result["completed_epochs"],"checkpoint":str(rd/"checkpoint.pt"),"peak_cuda_bytes":result.get("peak_cuda_bytes"),"parameters":result.get("parameter_count"),"architecture":result.get("architecture"),"official_test_evaluated":False}
+    native_methods={"ce_bp","vanilla_ffa_native","symba","layer_collab","lpredsim","deeperforward"}
+    if job["method"] in native_methods:
+        deeper=job["method"]=="deeperforward"
+        source=base_config.get("deeperforward_source_root" if deeper else "baseline_source_root")
+        if not source: raise ValueError("set baseline_source_root to the verified pinned upstream checkout")
+        rid=job["run_id"]; rd=Path(out)/"runs"/rid; rd.mkdir(parents=True,exist_ok=True)
+        if resume and deeper and not (rd/"deeperforward_checkpoint.pt").exists(): raise ValueError("cannot resume DeeperForward without its checkpoint")
+        if resume and not deeper: raise ValueError("pinned native FFA baseline entry points lack epoch-resume hooks; refusing to overwrite from epoch zero")
+        cmd=[sys.executable,"-m","credit_coordination.external_baselines","--baseline",job["method"],"--source-root",str(source),"--data-root",str(data_root or base_config.get("data_root","")),"--out",str(rd),"--device",str(device),"--epochs",str(job["epochs"]),"--batch-size",str(job["batch_size"]),"--seed",str(job["seed"]),"--arch",base_config.get("deeperforward_arch","resnet") if deeper else job.get("architecture",base_config.get("native_arch","cnn3"))]
+        if deeper and max_hours is not None: cmd += ["--max-hours",str(max_hours)]
+        if deeper: cmd += ["--resume"] if resume else []
+        if deeper and base_config.get("deeperforward_devices"): cmd += ["--devices",",".join(base_config["deeperforward_devices"])]
+        began=time.monotonic()
+        with (rd/"worker.log").open("w",encoding="utf-8") as log: subprocess.run(cmd,cwd=Path(__file__).resolve().parents[1],stdout=log,stderr=subprocess.STDOUT,check=True)
+        filename="deeperforward_result.json" if deeper else "native_result.json"; result=json.loads((rd/filename).read_text())
+        checkpoint_file=result["checkpoint"]
+        return {"run_id":rid,"status":result["status"],"error":None,"runtime_sec":time.monotonic()-began,"step":result.get("epochs",result.get("epochs_completed")),"completed_epochs":result.get("epochs",result.get("epochs_completed")),"checkpoint":str(rd/checkpoint_file),"peak_cuda_bytes":result.get("peak_cuda_bytes"),"parameters":result.get("parameters",result.get("parameter_count")),"architecture":result.get("arch",result.get("architecture")),"official_test_evaluated":False,"validation_accuracy":result.get("validation_accuracy_final")}
+    if job.get("architecture"):
+        from .cnn_runner import run as run_cnn
+        rid=job["run_id"]; rd=Path(out)/"runs"/rid
+        cnn_cfg={**base_config,"run_id":rid,"data_root":data_root,"seed":job["seed"],"architecture":job["architecture"],"method":job["method"],"epochs":job["epochs"],"batch_size":job["batch_size"],"lr":job["base_lr"]*(job["depth"] if job["lr_scaling"]=="depth_scaled" else 1.0),"width_multiplier":float(job.get("width_multiplier",base_config.get("width_multiplier",1.0))),"horizon":int(job.get("horizon",base_config.get("horizon",1))),"spectral_rho":float(job.get("spectral_rho",base_config.get("spectral_rho",0.0)))}
+        began=time.monotonic(); result=run_cnn(cnn_cfg,rd,device=device,resume=resume,max_hours=max_hours)
+        return {"run_id":rid,"status":result["status"],"error":result.get("error"),"runtime_sec":time.monotonic()-began,"step":result.get("completed_epochs"),"completed_epochs":result.get("completed_epochs"),"checkpoint":str(rd/"checkpoint.pt"),"peak_cuda_bytes":result.get("peak_cuda_bytes"),"parameters":result.get("parameters"),"architecture":result.get("architecture"),"official_test_evaluated":False}
     cfg={**base_config,"data_root":data_root}; rid=job["run_id"]; rd=Path(out)/"runs"/rid; rd.mkdir(parents=True,exist_ok=True)
     ds=dataset(cfg,job["seed"]); train_ds,val_ds=ds
     diag_per_class=int(cfg.get("diagnostic_per_class",2)); diag_indices,diag_ids=stratified_diagnostic_indices(val_ds,diag_per_class,job["seed"]+101)
@@ -239,7 +294,7 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
                     def task_fn():
                         mm,_,_=model.margins(dx,dy,dneg)
                         return pair_loss(torch.stack(mm).mean(0))
-                    matched=evaluate_matched_steps(model,task_fn,blocks,local_g,task_b,lr,compute_curvature=bool(cfg.get("directional_curvature",True)))
+                    matched=evaluate_matched_steps(model,task_fn,blocks,local_g,task_b,lr,compute_curvature=bool(cfg.get("directional_curvature",True)),seed=job["seed"]+epoch)
                     step_rows=[r for r in step_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"diag_batch_id":"fixed_stratified_val","seed":job["seed"],"method":job["method"],**v} for v in matched]
                     weighted=metric_interventions([[job["depth"]*q for q in block] for block in task_b],local_g,direct_d,job["depth"])
                     intervention_rows=[r for r in intervention_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"seed":job["seed"],"method":job["method"],"paired_state_id":f"{rid}:{epoch}",**v} for v in weighted]
@@ -273,11 +328,48 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
     except Exception as e: status="failed"; err=f"{type(e).__name__}: {e}"; (rd/"traceback.txt").write_text(traceback.format_exc())
     st={"run_id":rid,"status":status,"error":err,"runtime_sec":time.monotonic()-start_time,"step":step,"completed_epochs":max((int(r["epoch"]) for r in train_rows),default=-1),"checkpoint":str(ckpt) if ckpt.exists() else None,"peak_cuda_bytes":torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None,"official_test_evaluated":False}; (rd/"status.json").write_text(json.dumps(st,indent=2)); return st
 
+def schedule_jobs(jobs,base_config,data_root,out,devices,max_hours=None,resume=False):
+    """Dynamic device workers with atomic per-run ownership and status files."""
+    out=Path(out); out.mkdir(parents=True,exist_ok=True); next_job=0; lock=threading.Lock(); began=time.monotonic()
+    def worker(device):
+        nonlocal next_job
+        completed=[]
+        while True:
+            with lock:
+                if next_job>=len(jobs): return completed
+                index=next_job; next_job+=1; job=jobs[index]
+            remaining=None if max_hours is None else max_hours-(time.monotonic()-began)/3600
+            if remaining is not None and remaining<2/60:
+                completed.append({"run_id":job["run_id"],"status":"pending_budget","error":"less than two minutes remain for safe checkpoint cleanup","runtime_sec":0.,"peak_cuda_bytes":None}); continue
+            rd=out/"runs"/job["run_id"]; rd.mkdir(parents=True,exist_ok=True); lease=rd/"worker.lock"
+            try:
+                with lease.open("x",encoding="utf-8") as f: f.write(json.dumps({"pid":os.getpid(),"device":str(device),"started":time.time()}))
+            except FileExistsError:
+                completed.append({"run_id":job["run_id"],"status":"already_owned","error":"run is held by another worker","runtime_sec":0.,"peak_cuda_bytes":None}); continue
+            temp=rd/"status.json.tmp"; temp.write_text(json.dumps({"run_id":job["run_id"],"status":"running","device":str(device)},indent=2)); os.replace(temp,rd/"status.json")
+            try: status=execute_job(job,base_config,data_root,out,device,remaining,resume)
+            except Exception as exc:
+                status={"run_id":job["run_id"],"status":"failed","error":f"{type(exc).__name__}: {exc}","runtime_sec":0.,"peak_cuda_bytes":None}
+                (rd/"traceback.txt").write_text(traceback.format_exc(),encoding="utf-8")
+            temp=rd/"status.json.tmp"; temp.write_text(json.dumps(status,indent=2)); os.replace(temp,rd/"status.json")
+            try: lease.unlink()
+            except OSError: pass
+            completed.append(status)
+    statuses=[]
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        futures=[pool.submit(worker,device) for device in devices]
+        for future in futures: statuses.extend(future.result())
+    by_id={s["run_id"]:s for s in statuses}
+    return [by_id.get(j["run_id"],{"run_id":j["run_id"],"status":"pending","error":None,"runtime_sec":0.}) for j in jobs]
+
 def main():
     ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest="cmd",required=True)
     for name in ("plan","run"):
-        p=sub.add_parser(name); p.add_argument("--config",required=True); p.add_argument("--out",required=True); p.add_argument("--device",default="cpu"); p.add_argument("--data-root"); p.add_argument("--only-runs"); p.add_argument("--seed",type=int); p.add_argument("--seeds"); p.add_argument("--depths"); p.add_argument("--max-hours",type=float); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
+        p=sub.add_parser(name); p.add_argument("--config",required=True); p.add_argument("--out",required=True); p.add_argument("--device",default="cpu"); p.add_argument("--devices"); p.add_argument("--workers",type=int,default=1); p.add_argument("--data-root"); p.add_argument("--baseline-source-root"); p.add_argument("--deeperforward-source-root"); p.add_argument("--deeperforward-devices"); p.add_argument("--only-runs"); p.add_argument("--seed",type=int); p.add_argument("--seeds"); p.add_argument("--depths"); p.add_argument("--max-hours",type=float); p.add_argument("--resume",action="store_true"); p.add_argument("--dry-run",action="store_true")
     a=ap.parse_args(); c=load_config(a.config)
+    if a.baseline_source_root: c["baseline_source_root"]=a.baseline_source_root
+    if a.deeperforward_source_root: c["deeperforward_source_root"]=a.deeperforward_source_root
+    if a.deeperforward_devices: c["deeperforward_devices"]=[v.strip() for v in a.deeperforward_devices.split(",") if v.strip()]
     if a.seed is not None: c["seeds"]=[a.seed]
     if a.seeds: c["seeds"]=[int(v) for v in a.seeds.split(",") if v.strip()]
     if a.depths: c["depths"]=[int(v) for v in a.depths.split(",") if v.strip()]
@@ -292,22 +384,20 @@ def main():
         print(f"Planned {len(jobs)} filtered runs")
         for j in jobs: print(f"{j['run_id']} {j['dataset']} {j['method']} L={j['depth']} seed={j['seed']} epochs={j['epochs']}")
     if a.cmd=="plan" or a.dry_run: return
-    if a.device.startswith("cuda") and not torch.cuda.is_available(): raise SystemExit("CUDA requested but unavailable; refusing silent CPU fallback")
-    started=time.monotonic(); statuses=[]
-    for j in jobs:
-        remaining=None if a.max_hours is None else a.max_hours-(time.monotonic()-started)/3600
-        if remaining is not None and remaining<2/60: break
-        statuses.append(execute_job(j,c,a.data_root,a.out,a.device,remaining,a.resume))
-        if statuses[-1]["status"] in ("failed","oom"): continue
-    out=Path(a.out); (out/"status_manifest.json").write_text(json.dumps({"completed":statuses,"pending_run_ids":[j["run_id"] for j in jobs[len(statuses):]]},indent=2))
+    devices=[d.strip() for d in a.devices.split(",") if d.strip()] if a.devices else [a.device]*max(1,a.workers)
+    if a.workers<1 or (a.devices and len(devices)!=a.workers): raise SystemExit("--workers must equal the count of --devices")
+    cuda_devices=[str(torch.device(d)) for d in devices if str(d).startswith("cuda")]
+    if cuda_devices and not torch.cuda.is_available(): raise SystemExit("CUDA requested but unavailable; refusing silent CPU fallback")
+    if len(cuda_devices)!=len(set(cuda_devices)): raise SystemExit("parallel CUDA workers must use distinct devices")
+    statuses=schedule_jobs(jobs,c,a.data_root,a.out,devices,a.max_hours,a.resume)
+    out=Path(a.out); manifest=out/"status_manifest.json"; temp=manifest.with_suffix(".json.tmp"); temp.write_text(json.dumps({"completed":statuses,"pending_run_ids":[s["run_id"] for s in statuses if s["status"].startswith("pending") or s["status"]=="already_owned"]},indent=2)); os.replace(temp,manifest)
     if statuses:
         metadata={j["run_id"]:j for j in jobs}
         rows=[]
         for st in statuses:
             j=metadata[st["run_id"]]
-            rows.append({**{k:j.get(k) for k in ("run_id","protocol","dataset","method","depth","width","seed","epochs","batch_size","base_lr","lr_scaling","threshold","optimizer","data_split")},"n_params":None,"status":st["status"],"runtime_sec":st["runtime_sec"],"peak_cuda_bytes":st.get("peak_cuda_bytes"),"error":st.get("error")})
-        with (out/"runs.csv").open("w",newline="") as f:
-            writer=csv.DictWriter(f,fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
+            rows.append({**{k:j.get(k) for k in ("run_id","protocol","dataset","method","architecture","depth","width","width_multiplier","horizon","spectral_rho","seed","epochs","batch_size","base_lr","lr_scaling","threshold","optimizer","data_split")},"n_params":st.get("parameters"),"status":st["status"],"runtime_sec":st["runtime_sec"],"peak_cuda_bytes":st.get("peak_cuda_bytes"),"error":st.get("error")})
+        atomic_csv(out/"runs.csv",rows,("run_id",))
     print(json.dumps(statuses,indent=2))
     if (c["protocol"]=="smoke" or c.get("strict_smoke",False)) and (len(statuses)!=len(jobs) or any(s["status"]!="ok" for s in statuses)):
         raise SystemExit("STRICT_SMOKE_FAIL: one or more strict preflight runs failed, OOMed, or remained pending")

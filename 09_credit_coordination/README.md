@@ -1,6 +1,6 @@
 # Credit Coordination experiment package
 
-This is a patch-only analysis extension for the frozen theory. It adds an equal-width residual MLP adaptation with affine-free LayerNorm, GELU, explicit label-conditioned examples and summed squared-activation goodness. Native upstream training files are unchanged. The source clone has no license file, so this package does not bundle or depend on upstream source.
+This is a patch-only experimental package for the frozen theory. It includes the original residual-MLP runner, an objective-matched CNN3/6/9/12 and fixed-shape residual-CNN/ResNet18/56 runner, real CIFAR-10/100 and Tiny ImageNet training loaders, and an explicit post-freeze held-out evaluator. Native baseline source trees are fetched at pinned commits into a separate directory and are never bundled; the audited repositories do not include a license file.
 
 ## Local CPU verification
 
@@ -15,7 +15,7 @@ python -m credit_coordination.experiments run --config configs/smoke.json --devi
 python -m credit_coordination.reporting --input results/smoke --out results/smoke/report --archive
 ```
 
-The synthetic dataset is an explicit smoke-only fixture; experiment configs never fall back to it. CIFAR-10 requires an already attached/extracted local dataset and never downloads implicitly. Current CIFAR support expects the standard torchvision CIFAR-10 directory/batch format.
+The synthetic dataset is an explicit smoke-only fixture; research configs never fall back to it. CIFAR loaders use attached torchvision-format files without implicit download. Tiny ImageNet uses `wnids.txt`, train folders, and `val_annotations.txt` with one class mapping. `configs/cnn_arch_smoke.json` trains every registered CNN/ResNet adapter for a tiny CPU smoke. `credit_coordination.experiments` dispatches MLP, CNN, SGR and pinned native methods from common experiment configs. CNN spectral, grouped-horizon, and matched-norm/HVP paths are configured in `e4_cnn3_spectral.json`, `e5_cnn12_grouped.json`, and `e7_cnn_oracle.json`.
 
 ## Kaggle
 
@@ -25,7 +25,7 @@ The Kaggle notebook clones the public patch-only repository directly (enable Int
 python 09_credit_coordination/scripts/package_for_kaggle.py --out credit_coordination_kaggle.zip
 ```
 
-Enable one CUDA GPU and attach CIFAR-10 input data. The notebook `notebooks/kaggle_experiments.ipynb` inspects the Kaggle image, clones this repository, runs CPU verification, executes synthetic and CIFAR GPU smoke checks, plans the selected profile, reports results and creates a result archive. It does not install/reinstall PyTorch or download data. Its default profile is `smoke`; review preflight output before changing it to `pilot`.
+Enable CUDA and attach data. The notebook `notebooks/kaggle_experiments.ipynb` inspects the Kaggle image, clones this repository, runs CPU verification, executes synthetic and CIFAR GPU smoke checks, prepares pinned baseline source when selecting `e8_native_baselines`, plans, runs, resumes supported adapters, reports results and creates an archive. It does not replace Kaggle's CUDA PyTorch. Its default profile remains the tiny synthetic smoke; select a CIFAR experiment explicitly after reviewing the plan.
 
 Equivalent commands after extraction into `/kaggle/working/credit-coordination/09_credit_coordination`:
 
@@ -37,7 +37,9 @@ python -m credit_coordination.experiments run --config configs/smoke.json --devi
 python -m credit_coordination.experiments plan --config configs/gpu_smoke.json --out /kaggle/working/credit_results/gpu_smoke
 python -m credit_coordination.experiments run --config configs/gpu_smoke.json --device cuda --data-root /kaggle/input/cifar10 --out /kaggle/working/credit_results/gpu_smoke
 python -m credit_coordination.experiments run --config configs/pilot.json --device cuda --data-root /kaggle/input/cifar10 --out /kaggle/working/credit_results --max-hours 8 --resume
-python -m credit_coordination.experiments run --config configs/paper_core.json --device cuda --data-root /kaggle/input/cifar10 --out /kaggle/working/credit_results --max-hours 8 --resume
+python -m credit_coordination.experiments run --config configs/paper_core.json --devices cuda:0,cuda:1 --workers 2 --data-root /kaggle/input/cifar10 --out /kaggle/working/credit_results --max-hours 8 --resume
+python scripts/prepare_baselines.py --dest /kaggle/working/baselines --only ffa-theory --only deeperforward
+python -m credit_coordination.experiments run --config configs/e8_native_baselines.json --devices cuda:0,cuda:1 --workers 2 --baseline-source-root /kaggle/working/baselines/ffa-theory --deeperforward-source-root /kaggle/working/baselines/deeperforward --data-root /kaggle/input/cifar10 --out /kaggle/working/credit_results/e8_native --max-hours 8
 python -m credit_coordination.reporting --input /kaggle/working/credit_results --out /kaggle/working/credit_results/report --archive
 ```
 
@@ -45,4 +47,4 @@ python -m credit_coordination.reporting --input /kaggle/working/credit_results -
 
 ## Scope
 
-V1–V3 CPU checks and the synthetic training smoke are implemented. The new theory-aligned MLP is an analysis adaptation, not a reproduction of upstream CNN3/6/9 or ResNet. Native CNN/ResNet adapters, spectral/locality controls, and real CIFAR campaign results remain outstanding and are itemized in `IMPLEMENTATION_REPORT.md`. Do not interpret results from the smoke fixture as model performance evidence.
+The objective-matched CNN adapters and SGR runner are explicit adaptations; native BP/FFA/SymBa/Layer Collaboration/LPredSim and DeeperForward preserve their external training objectives. Native upstream FFA entry points currently save final state but do not expose an epoch-resume API. CIFAR/Tiny ImageNet GPU runs and all research conclusions remain pending until executed on Kaggle. Do not interpret tiny synthetic smoke values as model-performance evidence.
