@@ -21,7 +21,7 @@ def goodness_gram(score:torch.Tensor,params:Sequence[torch.Tensor],rank_tol:floa
         grads=torch.autograd.grad(score.reshape(-1)[i],params,retain_graph=retain_graph or i+1<score.numel(),allow_unused=True)
         rows.append(torch.cat([(torch.zeros_like(p) if g is None else g).reshape(-1) for p,g in zip(params,grads)]).detach().to(torch.float64))
     J=torch.stack(rows); H=J@J.T
-    ev=torch.linalg.eigvalsh(H); tol=rank_tol*max(float(ev.abs().max()),1.0); positive=ev[ev>tol]
+    ev=torch.linalg.eigvalsh(H); tol=rank_tol*float(ev.abs().max()); positive=ev[ev>tol]
     rank=int((ev>tol).sum()); return {"eigenvalues":ev.tolist(),"rank":rank,"eig_min":float(ev.min()),"eig_min_positive":float(positive.min()) if positive.numel() else None,"eig_max":float(ev.max()),"condition_number":float(ev.max()/positive.min()) if rank==len(ev) and rank else math.inf,"rank_tolerance":rank_tol}
 
 def aggregate_diagnostics(model,x,y_pos,y_neg,local_kind="ranking",threshold=2.0,gradient_kind="actual_local",goodness_pairs=2):

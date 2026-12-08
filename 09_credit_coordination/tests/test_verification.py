@@ -3,7 +3,7 @@ import pytest
 import torch
 from credit_coordination.verification import circle_case,v2_smoke,v3_profiles,dense_transport_reference
 from credit_coordination.balance import balance_from_gradients
-from credit_coordination.diagnostics import effective_rank
+from credit_coordination.diagnostics import effective_rank,goodness_gram
 from credit_coordination.models import TheoryResidualMLP
 from credit_coordination.diagnostics import aggregate_diagnostics
 from credit_coordination.objectives import pair_loss
@@ -43,6 +43,12 @@ def test_elc_uses_uncentered_sample_gram():
     r=effective_rank(x)["effective_rank"]; k=x@x.T
     expected=float(torch.trace(k)**2/(k*k).sum())
     assert math.isclose(r,expected,rel_tol=1e-12,abs_tol=1e-12)
+
+def test_goodness_gram_rank_is_invariant_to_small_scale():
+    for scale in (1.0, 1e-8):
+        p=torch.tensor([1.,2.],dtype=torch.float64,requires_grad=True)
+        result=goodness_gram(scale*p,[p])
+        assert result["rank"]==2
 
 def test_diagnostics_do_not_change_mode_parameters_or_rng():
     torch.manual_seed(71); model=TheoryResidualMLP(2,6,input_dim=12,classes=3).double().train()

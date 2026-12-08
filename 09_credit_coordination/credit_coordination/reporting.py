@@ -84,8 +84,8 @@ def report(input_dir,out_dir):
         for seed,value,count in per_run.values(): by_seed.setdefault(seed,[]).append((value,count))
         observations=sorted(((seed,float(np.mean([v for v,_ in vals])),sum(c for _,c in vals)) for seed,vals in by_seed.items()),key=lambda v:str(v[0]))
         values=np.asarray([v for _,v,_ in observations],dtype=float); n=len(values)
-        boot=np.asarray([bootstrap_rng.choice(values,size=n,replace=True).mean() for _ in range(2000)]) if n else np.asarray([])
-        seed_rows.append({"experiment_config_id":exp_id,"protocol":protocol,"dataset":dataset,"method":method,"depth":depth,"width":width,"epochs":epochs,"batch_size":batch_size,"lr":lr,"base_lr":base_lr,"threshold":threshold,"lr_scaling":scaling,"condition":condition,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n else None,"observations_before_seed_aggregation":sum(count for _,_,count in observations)})
+        boot=np.asarray([bootstrap_rng.choice(values,size=n,replace=True).mean() for _ in range(2000)]) if n>1 else np.asarray([])
+        seed_rows.append({"experiment_config_id":exp_id,"protocol":protocol,"dataset":dataset,"method":method,"depth":depth,"width":width,"epochs":epochs,"batch_size":batch_size,"lr":lr,"base_lr":base_lr,"threshold":threshold,"lr_scaling":scaling,"condition":condition,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n>1 else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n>1 else None,"observations_before_seed_aggregation":sum(count for _,_,count in observations)})
     if seed_rows:
         with (out/"seed_statistics.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=list(seed_rows[0])); w.writeheader(); w.writerows(seed_rows)
