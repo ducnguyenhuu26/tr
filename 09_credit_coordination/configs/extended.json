@@ -1,0 +1,19 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": ["ranking_ffa", "aggregate_bp"],
+  "depths": [8, 32],
+  "seeds": [0, 1],
+  "epochs": 10,
+  "width": 128,
+  "batch_size": 128,
+  "lr": 0.001,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 2,
+  "threshold": 2.0,
+  "unsupported": ["CIFAR-100 adapter", "native ResNet adapter", "ViT/transformer extension"]
+}

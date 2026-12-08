@@ -1,0 +1,18 @@
+{
+  "protocol": "smoke",
+  "dataset": "synthetic",
+  "methods": ["ranking_ffa", "threshold_ffa", "aggregate_bp"],
+  "depths": [2],
+  "seeds": [0],
+  "epochs": 1,
+  "width": 8,
+  "batch_size": 16,
+  "lr": 0.001,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 8.0,
+  "diagnostic_per_class": 1,
+  "goodness_gram_pairs": 1,
+  "smoke_examples": 32,
+  "threshold": 2.0
+}

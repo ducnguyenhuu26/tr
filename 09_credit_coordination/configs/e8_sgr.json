@@ -1,0 +1,18 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "methods": ["sgr"],
+  "architecture": "residual_cnn",
+  "depths": [6],
+  "seeds": [0, 1, 2],
+  "epochs": 200,
+  "width": 128,
+  "width_multiplier": 1.0,
+  "residual_blocks": 6,
+  "batch_size": 128,
+  "lr": 0.1,
+  "momentum": 0.9,
+  "weight_decay": 0.0005,
+  "sgr_lambda": 1.0,
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved"
+}

@@ -1,0 +1,20 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "methods": ["ranking_ffa", "aggregate_bp"],
+  "architecture": "cnn3",
+  "depths": [3],
+  "seeds": [0, 1, 2],
+  "epochs": 10,
+  "width": 128,
+  "width_multiplier": 1.0,
+  "batch_size": 128,
+  "lr": 0.001,
+  "run_matched_norm": true,
+  "directional_curvature": true,
+  "intervention_epochs": [1, 5, 10],
+  "goodness_gram_pairs": 8,
+  "diagnostic_per_class": 20,
+  "diagnostic_balance_tolerance": 1e-7,
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved"
+}

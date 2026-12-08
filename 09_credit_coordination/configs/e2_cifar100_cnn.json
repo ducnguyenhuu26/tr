@@ -1,0 +1,17 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar100",
+  "methods": ["ranking_ffa", "threshold_ffa", "aggregate_bp"],
+  "architectures": ["cnn3", "cnn9"],
+  "depths": [3],
+  "seeds": [0, 1, 2],
+  "epochs": 200,
+  "width": 128,
+  "width_multiplier": 1.0,
+  "batch_size": 128,
+  "lr": 0.001,
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 4,
+  "diagnostic_balance_tolerance": 1e-7,
+  "data_split": "official CIFAR-100 train stratified 90/10; official test reserved"
+}

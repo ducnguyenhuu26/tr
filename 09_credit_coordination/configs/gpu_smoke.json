@@ -1,0 +1,20 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": ["ranking_ffa", "threshold_ffa", "aggregate_bp"],
+  "depths": [4, 32],
+  "seeds": [0],
+  "epochs": 3,
+  "width": 64,
+  "batch_size": 32,
+  "lr": 0.001,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 64.0,
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 2,
+  "threshold": 2.0,
+  "strict_smoke": true,
+  "diagnostic_balance_tolerance": 1e-7
+}

@@ -1,0 +1,16 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "methods": ["ce_bp", "vanilla_ffa_native", "symba", "layer_collab", "lpredsim", "deeperforward"],
+  "architecture": "cnn3",
+  "native_arch": "cnn3",
+  "deeperforward_arch": "resnet",
+  "depths": [3],
+  "seeds": [0, 1, 2],
+  "epochs": 200,
+  "width": 128,
+  "batch_size": 128,
+  "lr": 0.001,
+  "data_split": "official CIFAR-10 train stratified 90/10; validation only during training; official test reserved",
+  "strict_smoke": false
+}
