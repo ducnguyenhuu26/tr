@@ -11,6 +11,7 @@ from credit_coordination.experiments import (execute_job,run_id,uniform_wrong_la
     calibrate_initial_goodness,evaluate_validation)
 from credit_coordination.interventions import matched_norm_directions,directional_curvature,metric_interventions
 from torch.utils.data import DataLoader
+from credit_coordination.reporting import report
 
 def test_circle_autograd_depth_4():
     r=circle_case(4)
@@ -156,3 +157,27 @@ def test_smoke_failure_is_propagated(monkeypatch,tmp_path):
         assert "STRICT_SMOKE_FAIL" in str(e)
     else:
         raise AssertionError("smoke failure did not propagate to the process")
+
+def test_reporting_bootstraps_seed_units_and_keeps_missing_values(tmp_path):
+    import csv,json
+    root=tmp_path/"campaign"; out=tmp_path/"report"
+    for rid,seed,cues,acc,step in (("a",1,(.2,.4),.5,.1),("b",2,(.6,.8),.75,.3)):
+        rd=root/"runs"/rid; rd.mkdir(parents=True)
+        (rd/"config_resolved.json").write_text(json.dumps({"method":"ranking_ffa","depth":4,"seed":seed,"lr_scaling":"fixed"}))
+        (rd/"status.json").write_text(json.dumps({"run_id":rid,"status":"ok"}))
+        (rd/"training.csv").write_text("run_id,epoch,val_acc,val_loss\n"+f"{rid},0,0.1,2.0\n{rid},1,{acc},1.0\n")
+        (rd/"credit.csv").write_text("run_id,epoch,CUE,ELC\n"+f"{rid},0,{cues[0]},\n{rid},1,{cues[1]},\n")
+        (rd/"steps.csv").write_text("run_id,direction,alpha_multiplier,actual_reduction,predicted_reduction,curvature\n"+f"{rid},matched_norm_oracle,1,{step},{step},-0.2\n")
+        (rd/"interventions.csv").write_text("run_id,treatment,CUE,D,O,B,Q,V,X\n"+f"{rid},uniform,0.8,1,2,3,4,5,6\n")
+    result=report(root,out)
+    assert result["seed_statistics_rows"]>=5
+    with (out/"seed_statistics.csv").open(newline="") as f: rows=list(csv.DictReader(f))
+    cue=next(r for r in rows if r["condition"]=="credit_checkpoints" and r["metric"]=="CUE")
+    assert math.isclose(float(cue["mean"]),.5,abs_tol=1e-12) and cue["n_seeds"]=="2"
+    val=next(r for r in rows if r["condition"]=="final_validation" and r["metric"]=="val_acc")
+    assert math.isclose(float(val["mean"]),.625,abs_tol=1e-12)
+    step=next(r for r in rows if r["condition"]=="matched_norm_oracle@alpha_mult=1" and r["metric"]=="actual_reduction")
+    assert math.isclose(float(step["mean"]),.2,abs_tol=1e-12)
+    assert not any(r["metric"]=="ELC" for r in rows)
+    with (out/"credit.csv").open(newline="") as f: saved=list(csv.DictReader(f))
+    assert all(r["ELC"]=="" for r in saved)

@@ -12,7 +12,8 @@ def read_rows(root,name):
 def report(input_dir,out_dir):
     src=Path(input_dir); out=Path(out_dir); out.mkdir(parents=True,exist_ok=True)
     training=read_rows(src,"training.csv"); credit=read_rows(src,"credit.csv"); layers=read_rows(src,"layer.csv")
-    for name,rows in (("training.csv",training),("credit.csv",credit),("layer.csv",layers)):
+    steps=read_rows(src,"steps.csv"); interventions=read_rows(src,"interventions.csv")
+    for name,rows in (("training.csv",training),("credit.csv",credit),("layer.csv",layers),("steps.csv",steps),("interventions.csv",interventions)):
         if rows:
             with (out/name).open("w",newline="") as f: w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
     statuses=[]
@@ -33,19 +34,42 @@ def report(input_dir,out_dir):
             return q if math.isfinite(q) else None
         except (TypeError,ValueError): return None
     run_values={}
-    for rid in {r.get("run_id") for r in credit}:
-        rr=[r for r in credit if r.get("run_id")==rid]
-        meta=run_meta.get(rid,{})
-        key=(meta.get("method"),meta.get("depth"),meta.get("lr_scaling","fixed"))
-        for metric in ("CUE","D","O","B","Q","V","X","ELC","ELC_per_layer"):
-            vals=[number(r.get(metric)) for r in rr]
-            vals=[v for v in vals if v is not None]
-            if vals: run_values.setdefault((key,metric),[]).append((meta.get("seed"),float(np.mean(vals))))
+    def base_key(meta):
+        return (meta.get("protocol"),meta.get("dataset"),meta.get("method"),meta.get("depth"),meta.get("width"),meta.get("lr_scaling","fixed"))
+    def add_run_values(rows,metrics,condition_fn):
+        for rid in {r.get("run_id") for r in rows}:
+            rr=[r for r in rows if r.get("run_id")==rid]; meta=run_meta.get(rid,{})
+            base=base_key(meta)
+            for condition,subset in condition_fn(rr):
+                for metric in metrics:
+                    vals=[number(r.get(metric)) for r in subset]; vals=[v for v in vals if v is not None]
+                    if vals: run_values.setdefault((base,condition,metric),{})[rid]=(meta.get("seed"),float(np.mean(vals)),len(vals))
+    def step_conditions(rows):
+        groups={}
+        for row in rows:
+            condition=f"{row.get('direction')}@alpha_mult={float(row.get('alpha_multiplier',0)):g}"
+            groups.setdefault(condition,[]).append(row)
+        return list(groups.items())
+    def intervention_conditions(rows):
+        groups={}
+        for row in rows: groups.setdefault(row.get("treatment"),[]).append(row)
+        return list(groups.items())
+    add_run_values(credit,("CUE","D","O","B","Q","V","X","ELC","ELC_per_layer"),lambda rr:[("credit_checkpoints",rr)])
+    for rid in {r.get("run_id") for r in training}:
+        rr=[r for r in training if r.get("run_id")==rid]
+        if not rr: continue
+        final=[max(rr,key=lambda r:int(r.get("epoch",-1)))]; meta=run_meta.get(rid,{})
+        base=base_key(meta)
+        for metric in ("val_acc","val_loss"):
+            value=number(final[0].get(metric))
+            if value is not None: run_values.setdefault((base,"final_validation",metric),{})[rid]=(meta.get("seed"),value,1)
+    add_run_values(steps,("actual_reduction","predicted_reduction","curvature"),step_conditions)
+    add_run_values(interventions,("CUE","D","O","B","Q","V","X"),intervention_conditions)
     seed_rows=[]; bootstrap_rng=np.random.default_rng(20261208)
-    for ((method,depth,scaling),metric),observations in sorted(run_values.items(),key=str):
-        values=np.asarray([v for _,v in observations],dtype=float); n=len(values)
+    for ((protocol,dataset,method,depth,width,scaling),condition,metric),per_run in sorted(run_values.items(),key=str):
+        observations=sorted(per_run.values(),key=lambda v:str(v[0])); values=np.asarray([v for _,v,_ in observations],dtype=float); n=len(values)
         boot=np.asarray([bootstrap_rng.choice(values,size=n,replace=True).mean() for _ in range(2000)]) if n else np.asarray([])
-        seed_rows.append({"method":method,"depth":depth,"lr_scaling":scaling,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n else None,"observations_before_seed_aggregation":sum(1 for r in credit if run_meta.get(r.get("run_id"),{}).get("method")==method and run_meta.get(r.get("run_id"),{}).get("depth")==depth and r.get(metric) not in (None,""))})
+        seed_rows.append({"protocol":protocol,"dataset":dataset,"method":method,"depth":depth,"width":width,"lr_scaling":scaling,"condition":condition,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n else None,"observations_before_seed_aggregation":sum(count for _,_,count in observations)})
     if seed_rows:
         with (out/"seed_statistics.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=list(seed_rows[0])); w.writeheader(); w.writerows(seed_rows)
@@ -74,8 +98,8 @@ def report(input_dir,out_dir):
                 p=out/f"validation_loss.{ext}"; fig.savefig(p,dpi=180); plots.append(str(p))
             plt.close(fig)
     except ImportError: pass
-    (out/"summary.md").write_text("# Credit coordination run summary\n\n"+f"- Runs with status records: {len(statuses)}\n- Training observations: {len(training)}\n- Credit diagnostic observations: {len(credit)}\n- Layer diagnostic observations: {len(layers)}\n- Seed-level summary groups: {len(seed_rows)}\n- Failed/OOM/pending statuses: {sum(s.get('status')!='ok' for s in statuses)}\n\n`seed_statistics.csv` aggregates checkpoints within each run, then bootstraps across training seeds. It reports seed and raw observation counts separately. Missing diagnostic values remain missing.\n")
-    return {"runs":len(statuses),"training_rows":len(training),"credit_rows":len(credit),"layer_rows":len(layers),"seed_statistics_rows":len(seed_rows),"plots":plots,"out":str(out)}
+    (out/"summary.md").write_text("# Credit coordination run summary\n\n"+f"- Runs with status records: {len(statuses)}\n- Training observations: {len(training)}\n- Credit diagnostic observations: {len(credit)}\n- Layer diagnostic observations: {len(layers)}\n- Matched-step observations: {len(steps)}\n- Metric-intervention observations: {len(interventions)}\n- Seed-level summary groups: {len(seed_rows)}\n- Failed/OOM/pending statuses: {sum(s.get('status')!='ok' for s in statuses)}\n\n`seed_statistics.csv` selects final validation metrics, averages repeated diagnostics/steps within each run and condition, then bootstraps over run-level seed units. It reports seed and raw observation counts separately. Missing diagnostic values remain missing.\n")
+    return {"runs":len(statuses),"training_rows":len(training),"credit_rows":len(credit),"layer_rows":len(layers),"step_rows":len(steps),"intervention_rows":len(interventions),"seed_statistics_rows":len(seed_rows),"plots":plots,"out":str(out)}
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--input",required=True); ap.add_argument("--out",required=True); ap.add_argument("--archive",action="store_true"); ap.add_argument("--campaign"); a=ap.parse_args()
     r=report(a.input,a.out)
