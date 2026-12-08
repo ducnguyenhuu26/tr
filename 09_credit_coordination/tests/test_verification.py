@@ -1,12 +1,16 @@
 import math
 import torch
-from credit_coordination.verification import circle_case,v2_smoke,v3_profiles
+from credit_coordination.verification import circle_case,v2_smoke,v3_profiles,dense_transport_reference
 from credit_coordination.balance import balance_from_gradients
 from credit_coordination.diagnostics import effective_rank
 from credit_coordination.models import TheoryResidualMLP
 from credit_coordination.diagnostics import aggregate_diagnostics
 from credit_coordination.objectives import pair_loss
-from credit_coordination.experiments import execute_job,run_id
+from credit_coordination.experiments import (execute_job,run_id,uniform_wrong_labels,
+    stratified_diagnostic_indices,IndexedTensorDataset,SubsetWithMetadata,
+    calibrate_initial_goodness,evaluate_validation)
+from credit_coordination.interventions import matched_norm_directions,directional_curvature,metric_interventions
+from torch.utils.data import DataLoader
 
 def test_circle_autograd_depth_4():
     r=circle_case(4)
@@ -19,6 +23,11 @@ def test_v2_derivative_and_balance():
 
 def test_v3_profile_checks():
     assert v3_profiles()["status"]=="PASS"
+
+def test_dense_transport_reference_checks_individual_terms():
+    result=dense_transport_reference()
+    assert result["status"]=="PASS"
+    assert max(result["individual_balance_term_abs_errors"].values())<1e-10
 
 def test_zero_denominator_and_negative_cue():
     z=(torch.zeros(2,dtype=torch.float64),)
@@ -62,8 +71,8 @@ def test_training_path_unchanged_by_diagnostics_between_updates():
     assert torch.equal(rng0,rng1)
 
 def test_epoch_boundary_interrupt_resume_matches_uninterrupted(tmp_path):
-    cfg={"protocol":"smoke","dataset":"synthetic","methods":["ranking_ffa"],"depths":[2],"seeds":[4],"epochs":3,"width":6,"batch_size":4,"lr":.002,"smoke_examples":8}
-    job={"protocol":"smoke","dataset":"synthetic","method":"ranking_ffa","depth":2,"seed":4,"epochs":3,"width":6,"batch_size":4,"lr":.002,"threshold":2.0,"optimizer":"SGD","goodness":"sum squared activation","objective":"mean-layer aggregate ranking","lr_scaling":"fixed","data_split":"synthetic smoke"}
+    cfg={"protocol":"smoke","dataset":"synthetic","methods":["ranking_ffa"],"depths":[2],"seeds":[4],"epochs":3,"width":6,"batch_size":16,"lr":.002,"smoke_examples":100,"diagnostic_per_class":1,"goodness_gram_pairs":0}
+    job={"protocol":"smoke","dataset":"synthetic","method":"ranking_ffa","depth":2,"seed":4,"epochs":3,"width":6,"batch_size":16,"base_lr":.002,"threshold":2.0,"optimizer":"SGD","goodness":"sum squared activation","objective":"mean-layer aggregate ranking","lr_scaling":"fixed","data_split":"synthetic smoke"}
     job["run_id"]=run_id(job,"test")
     full=execute_job(job,cfg,None,tmp_path/"full","cpu")
     stopped=execute_job(job,cfg,None,tmp_path/"resumed","cpu",max_hours=120/3600)
@@ -74,3 +83,76 @@ def test_epoch_boundary_interrupt_resume_matches_uninterrupted(tmp_path):
     b=torch.load(tmp_path/"resumed"/"runs"/job["run_id"]/"checkpoint.pt",map_location="cpu",weights_only=False)
     assert all(torch.equal(a["model"][k],b["model"][k]) for k in a["model"])
     assert a["step"]==b["step"]
+    import csv,json
+    rows=list(csv.DictReader((tmp_path/"resumed"/"runs"/job["run_id"]/"training.csv").open()))
+    assert [int(r["epoch"]) for r in rows]==[0,1,2,3]
+    assert all(r["official_test_evaluated"]=="False" for r in rows)
+    sample=json.loads((tmp_path/"resumed"/"runs"/job["run_id"] / "diagnostic_samples.json").read_text())
+    assert set(sample["positive_labels"])==set(range(10)) and len(sample["negative_labels"])==10
+
+def test_downstream_local_loss_isolated_from_preceding_blocks():
+    torch.manual_seed(12); model=TheoryResidualMLP(3,7,input_dim=12,classes=3).double()
+    x=torch.randn(5,3,2,2,dtype=torch.float64); y=torch.tensor([0,1,2,0,1]); neg=torch.tensor([1,2,0,2,0])
+    margins,_,_=model.margins(x,y,neg,detach_between=True)
+    grads=torch.autograd.grad(pair_loss(margins[2]),list(model.blocks.parameters()),allow_unused=True)
+    n_earlier=sum(len(list(block.parameters())) for block in model.blocks[:2])
+    assert all(g is None or torch.count_nonzero(g)==0 for g in grads[:n_earlier])
+
+def test_norm_placement_and_controlled_goodness_initialization():
+    model=TheoryResidualMLP(2,8,input_dim=12,classes=3,norm_placement="post_linear",label_embedding_norm=1.25).double()
+    assert model.norm_placement=="post_linear"
+    assert torch.allclose(torch.linalg.vector_norm(model.label.weight,dim=1),torch.full((3,),1.25,dtype=torch.float64),atol=1e-10)
+    pre=TheoryResidualMLP(2,8,input_dim=12,classes=3,norm_placement="pre_linear").double()
+    assert pre.norm_placement=="pre_linear"
+    x=torch.randn(6,3,2,2,dtype=torch.float64); y=torch.tensor([0,1,2,0,1,2])
+    stats=calibrate_initial_goodness(model,x,y,8.)
+    assert abs(stats["mean_goodness_after"]-8.)<1e-5
+    assert torch.allclose(torch.linalg.vector_norm(model.label.weight,dim=1),torch.full((3,),1.25,dtype=torch.float64),atol=1e-10)
+
+def test_uniform_wrong_labels_and_stratified_diagnostic_metadata():
+    labels=torch.arange(1000)%5; g=torch.Generator().manual_seed(33)
+    neg=uniform_wrong_labels(labels,5,g)
+    assert torch.all(neg!=labels)
+    counts=torch.stack([(neg[labels==0]==k).sum() for k in range(5)])
+    assert int(counts[0])==0 and int(counts[1:].min())>0
+    y=torch.arange(200)%10; ds=IndexedTensorDataset(torch.zeros(200,3,2,2),y)
+    subset=SubsetWithMetadata(ds,list(range(200)))
+    ix,ids=stratified_diagnostic_indices(subset,2,9)
+    assert len(ix)==20 and len(ids)==20 and set(y[ix].tolist())==set(range(10))
+
+def test_validation_evaluates_all_examples_and_intervention_norms():
+    model=TheoryResidualMLP(2,5,input_dim=12,classes=3).eval()
+    x=torch.randn(17,3,2,2); y=torch.arange(17)%3; ds=IndexedTensorDataset(x,y)
+    neg=uniform_wrong_labels(y,3,torch.Generator().manual_seed(4))
+    acc,loss,n=evaluate_validation(model,DataLoader(ds,batch_size=4),neg,"cpu")
+    assert n==17 and math.isfinite(acc) and math.isfinite(loss)
+    B=[torch.randn(4,3) for _ in range(3)]; g=[torch.randn(4,3) for _ in range(3)]; d=[torch.randn(4,3) for _ in range(3)]
+    rows=metric_interventions(B,g,d,depth=3)
+    for name in ("uniform","increasing_bounded","decreasing_bounded"):
+        eta=next(r["eta"] for r in rows if r["treatment"]==name)
+        assert math.isclose(sum(eta)/3,1.,abs_tol=1e-12)
+
+def test_undefined_elc_is_missing_and_matched_norm_curvature_checks():
+    rank=effective_rank(torch.zeros(4,3))
+    assert rank["effective_rank"] is None and rank["zero"] and rank["invalid_reason"]
+    local=[(torch.tensor([3.,4.]),)]; task=[(torch.tensor([6.,8.]),)]
+    oracle,errors=matched_norm_directions(local,task)
+    assert torch.allclose(torch.linalg.vector_norm(oracle[0][0]),torch.tensor(5.))
+    assert errors[0]<1e-6
+    p=torch.nn.Parameter(torch.tensor([2.],dtype=torch.float64))
+    curvature=directional_curvature(1.5*p.square().sum(),[p],[torch.tensor([2.],dtype=torch.float64)])
+    assert math.isclose(curvature,12.,rel_tol=1e-12)
+
+def test_smoke_failure_is_propagated(monkeypatch,tmp_path):
+    import json,sys
+    import credit_coordination.experiments as exp
+    cfg={"protocol":"smoke","dataset":"synthetic","methods":["ranking_ffa"],"depths":[2],"seeds":[0],"epochs":1,"width":4,"batch_size":4,"lr":.001}
+    path=tmp_path/"smoke.json"; path.write_text(json.dumps(cfg))
+    monkeypatch.setattr(sys,"argv",["experiments","run","--config",str(path),"--out",str(tmp_path/"out"),"--device","cpu"])
+    monkeypatch.setattr(exp,"execute_job",lambda job,*args,**kwargs:{"run_id":job["run_id"],"status":"failed","runtime_sec":0,"error":"fixture"})
+    try:
+        exp.main()
+    except SystemExit as e:
+        assert "STRICT_SMOKE_FAIL" in str(e)
+    else:
+        raise AssertionError("smoke failure did not propagate to the process")

@@ -4,13 +4,22 @@ from torch import nn
 import torch.nn.functional as F
 
 class TheoryResidualMLP(nn.Module):
-    """Fixed-width scaled residual chain; label-conditioned stem is outside analyzed blocks."""
-    def __init__(self, depth: int, width: int = 128, input_dim: int = 3072, classes: int = 10, eps: float = 1e-5):
+    """Fixed-width scaled chain; ``post_linear`` is GELU(LN(Wx)), the primary protocol."""
+    def __init__(self, depth: int, width: int = 128, input_dim: int = 3072,
+                 classes: int = 10, eps: float = 1e-5,
+                 norm_placement: str = "post_linear", label_embedding_norm: float = 1.0):
         super().__init__()
         if depth < 1 or width < 2: raise ValueError("depth must be >=1 and width >=2")
+        if norm_placement not in ("post_linear", "pre_linear"):
+            raise ValueError("norm_placement must be 'post_linear' or 'pre_linear'")
+        if label_embedding_norm <= 0: raise ValueError("label_embedding_norm must be positive")
         self.depth,self.width,self.eps=depth,width,eps
+        self.norm_placement=norm_placement
+        self.label_embedding_norm=float(label_embedding_norm)
         self.stem=nn.Linear(input_dim,width)
         self.label=nn.Embedding(classes,width)
+        with torch.no_grad():
+            self.label.weight.copy_(F.normalize(self.label.weight,dim=1)*self.label_embedding_norm)
         self.norms=nn.ModuleList([nn.LayerNorm(width,elementwise_affine=False,eps=eps) for _ in range(depth)])
         self.blocks=nn.ModuleList([nn.Linear(width,width,bias=False) for _ in range(depth)])
     def forward_chain(self,x:torch.Tensor,y:torch.Tensor,detach_between:bool=False):
@@ -18,7 +27,12 @@ class TheoryResidualMLP(nn.Module):
         outs=[]
         for norm,block in zip(self.norms,self.blocks):
             source=h.detach() if detach_between else h
-            h=h+F.gelu(block(norm(source)))/self.depth
+            # Detach the skip and branch from the same source for strict local training.
+            if self.norm_placement=="post_linear":
+                branch=F.gelu(norm(block(source)))
+            else:
+                branch=F.gelu(block(norm(source)))
+            h=source+branch/self.depth
             outs.append(h)
         return outs
     def goodness(self,h:torch.Tensor)->torch.Tensor:

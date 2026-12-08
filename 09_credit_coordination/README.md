@@ -25,7 +25,7 @@ The Kaggle notebook clones the public patch-only repository directly (enable Int
 python 09_credit_coordination/scripts/package_for_kaggle.py --out credit_coordination_kaggle.zip
 ```
 
-Enable one CUDA GPU and attach CIFAR-10 input data. The notebook `notebooks/kaggle_experiments.ipynb` inspects the Kaggle image, clones this repository, runs CPU verification, plans and then runs the selected GPU profile, reports results and creates a result archive. It does not install/reinstall PyTorch or download data.
+Enable one CUDA GPU and attach CIFAR-10 input data. The notebook `notebooks/kaggle_experiments.ipynb` inspects the Kaggle image, clones this repository, runs CPU verification, executes synthetic and CIFAR GPU smoke checks, plans the selected profile, reports results and creates a result archive. It does not install/reinstall PyTorch or download data. Its default profile is `smoke`; review preflight output before changing it to `pilot`.
 
 Equivalent commands after extraction into `/kaggle/working/credit-coordination/09_credit_coordination`:
 
@@ -41,8 +41,8 @@ python -m credit_coordination.experiments run --config configs/paper_core.json -
 python -m credit_coordination.reporting --input /kaggle/working/credit_results --out /kaggle/working/credit_results/report --archive
 ```
 
-`--seeds 0,1` and `--depths 4,32` restrict the manifest. Use the same output root/config to resume epoch-boundary checkpoints. `--max-hours` reserves two minutes for checkpoint and cleanup. CUDA requests fail instead of silently using CPU. Full campaign runs are never launched by packaging or verification.
+`--seeds 0,1` and `--depths 4,32` restrict the manifest. Use the same output root/config to resume epoch-boundary checkpoints. `--max-hours` reserves two minutes for checkpoint and cleanup. CUDA requests fail instead of silently using CPU. `configs/lr_sensitivity.json` compares fixed and depth-scaled learning rates; `configs/interventions.json` enables matched-norm, directional-curvature, selected-batch goodness-Gram, and metric-weight controls. Full campaign runs are never launched by packaging or verification.
 
 ## Scope
 
-V1–V3 CPU checks and the synthetic training smoke are implemented. The new theory-aligned MLP is an analysis adaptation, not a reproduction of upstream CNN3/6/9 or ResNet. Native CNN/ResNet adapters, exact activation ELC traces during training, selected-batch goodness Gram tables, matched-norm/HVP step sweeps, spectral/locality controls, interrupted-vs-uninterrupted process test, and paper-level seed analysis remain unimplemented and are itemized in `IMPLEMENTATION_REPORT.md`. Do not interpret results from the smoke fixture as model performance evidence.
+V1–V3 CPU checks and the synthetic training smoke are implemented. The new theory-aligned MLP is an analysis adaptation, not a reproduction of upstream CNN3/6/9 or ResNet. Native CNN/ResNet adapters, spectral/locality controls, and real CIFAR campaign results remain outstanding and are itemized in `IMPLEMENTATION_REPORT.md`. Do not interpret results from the smoke fixture as model performance evidence.

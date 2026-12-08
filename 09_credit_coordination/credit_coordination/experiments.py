@@ -3,10 +3,11 @@ import argparse,csv,hashlib,json,os,platform,random,time,traceback
 from pathlib import Path
 import numpy as np
 import torch
-from torch.utils.data import DataLoader,TensorDataset,Subset
+from torch.utils.data import DataLoader,TensorDataset,Subset,Dataset
 from .models import TheoryResidualMLP
 from .objectives import pair_loss,threshold_loss
 from .diagnostics import aggregate_diagnostics
+from .interventions import evaluate_matched_steps,metric_interventions,gradients_for_task_and_local
 
 def upstream_commit():
     try:
@@ -29,7 +30,9 @@ def config_hash(obj): return hashlib.sha256(json.dumps(obj,sort_keys=True,separa
 def run_id(c,upstream="unknown"):
     return config_hash({"upstream_commit":upstream,**c})
 def make_jobs(c):
-    return [dict(protocol=c["protocol"],dataset=c["dataset"],method=m,depth=int(d),seed=int(s),epochs=int(c["epochs"]),width=int(c["width"]),batch_size=int(c["batch_size"]),lr=float(c["lr"]),threshold=float(c.get("threshold",2.0)),optimizer="SGD",goodness="sum squared activation",objective="mean-layer aggregate ranking",lr_scaling="fixed",data_split=c.get("data_split","official-train stratified 90/10")) for m in c["methods"] for d in c["depths"] for s in c["seeds"]]
+    scalings=c.get("lr_scalings",["fixed"])
+    if any(v not in ("fixed","depth_scaled") for v in scalings): raise ValueError("lr_scalings accepts fixed and depth_scaled")
+    return [dict(protocol=c["protocol"],dataset=c["dataset"],method=m,depth=int(d),seed=int(s),epochs=int(c["epochs"]),width=int(c["width"]),batch_size=int(c["batch_size"]),base_lr=float(c["lr"]),threshold=float(c.get("threshold",2.0)),optimizer="SGD",goodness="sum squared activation",objective="mean-layer aggregate ranking",lr_scaling=scale,data_split=c.get("data_split","official-train stratified 90/10")) for scale in scalings for m in c["methods"] for d in c["depths"] for s in c["seeds"]]
 def plan_jobs(config_path,out,only_runs=None):
     c=load_config(config_path); jobs=make_jobs(c)
     commit=upstream_commit()
@@ -49,120 +52,205 @@ def environment():
         import subprocess; info["git_commit"]=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     except Exception: pass
     return info
-def rng_state(loader_gen):
-    return {"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,"loader":loader_gen.get_state()}
-def restore_rng(s,loader_gen):
+def rng_state(loader_gen,diagnostic_gen=None):
+    return {"python":random.getstate(),"numpy":np.random.get_state(),"torch":torch.get_rng_state(),"cuda":torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,"loader":loader_gen.get_state(),"diagnostic":diagnostic_gen.get_state() if diagnostic_gen is not None else None}
+def restore_rng(s,loader_gen,diagnostic_gen=None):
     random.setstate(s["python"]); np.random.set_state(s["numpy"]); torch.set_rng_state(s["torch"]); loader_gen.set_state(s["loader"])
-    if s["cuda"] is not None and torch.cuda.is_available(): torch.cuda.set_rng_state_all(s["cuda"])
+    if s["cuda"] is not None:
+        if not torch.cuda.is_available(): raise RuntimeError("checkpoint contains CUDA RNG state but CUDA is unavailable")
+        if len(s["cuda"])!=torch.cuda.device_count(): raise RuntimeError("checkpoint CUDA device count differs from current runtime")
+        torch.cuda.set_rng_state_all(s["cuda"])
+    elif torch.cuda.is_available(): raise RuntimeError("checkpoint has no CUDA RNG state; refusing a non-reproducible CUDA resume")
+    if diagnostic_gen is not None and s.get("diagnostic") is not None: diagnostic_gen.set_state(s["diagnostic"])
 def atomic_save(payload,path):
     path=Path(path); tmp=path.with_suffix(path.suffix+".tmp"); torch.save(payload,tmp); os.replace(tmp,path)
+
+def atomic_csv(path,rows,key_fields):
+    if not rows: return
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True); unique={}
+    for row in rows: unique[tuple(row.get(k) for k in key_fields)]=row
+    ordered=sorted(unique.values(),key=lambda r:tuple(str(r.get(k,"")) for k in key_fields))
+    tmp=path.with_suffix(path.suffix+".tmp")
+    with tmp.open("w",newline="",encoding="utf-8") as f:
+        writer=csv.DictWriter(f,fieldnames=list(ordered[0])); writer.writeheader(); writer.writerows(ordered)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp,path)
+
+def uniform_wrong_labels(labels:torch.Tensor,num_classes:int,generator:torch.Generator|None=None)->torch.Tensor:
+    """Sample uniformly from the num_classes-1 incorrect labels for each target."""
+    if num_classes<2 or torch.any((labels<0)|(labels>=num_classes)): raise ValueError("labels outside declared class range")
+    draw=torch.randint(num_classes-1,labels.shape,device=labels.device,generator=generator)
+    return draw+(draw>=labels).to(draw.dtype)
+
+class IndexedTensorDataset(Dataset):
+    def __init__(self,x,y): self.x=x; self.targets=y.tolist(); self.sample_ids=list(range(len(y)))
+    def __len__(self): return len(self.targets)
+    def __getitem__(self,i): return self.x[i],self.targets[i]
+
+def stratified_diagnostic_indices(dataset,per_class:int,seed:int,num_classes:int=10):
+    targets=np.asarray(dataset.targets); ids=[]; indices=[]; rng=np.random.default_rng(seed)
+    for cls in range(num_classes):
+        candidates=np.flatnonzero(targets==cls)
+        if len(candidates)<per_class: raise ValueError(f"validation split has {len(candidates)} examples for class {cls}; need {per_class}")
+        chosen=rng.choice(candidates,size=per_class,replace=False).tolist(); indices.extend(chosen)
+    rng.shuffle(indices); ids=[int(dataset.sample_ids[i]) for i in indices]
+    return indices,ids
+
+@torch.no_grad()
+def calibrate_initial_goodness(model,x,labels,target_mean:float):
+    """Scale fixed stem/label inputs to a declared mean goodness target before epoch zero."""
+    if target_mean<=0: raise ValueError("initial goodness target must be positive")
+    factors=[]; before=None
+    for _ in range(32):
+        acts=model.forward_chain(x,labels)
+        mean=float(torch.stack([model.goodness(h).mean() for h in acts]).mean())
+        if before is None: before=mean
+        if not np.isfinite(mean) or mean<=0: raise RuntimeError(f"initial goodness is not calibratable: {mean}")
+        if abs(mean-target_mean)<=max(1e-8,1e-6*target_mean): break
+        factor=float(np.sqrt(target_mean/mean)); factors.append(factor)
+        # Keep normalized label embeddings fixed; calibrate only the data stem.
+        model.stem.weight.mul_(factor); model.stem.bias.mul_(factor)
+    acts=model.forward_chain(x,labels); after=float(torch.stack([model.goodness(h).mean() for h in acts]).mean())
+    norms=torch.linalg.vector_norm(model.label.weight.detach(),dim=1).cpu().tolist()
+    if abs(after-target_mean)>max(1e-5,1e-4*target_mean): raise RuntimeError(f"initial goodness calibration failed: target={target_mean}, observed={after}")
+    return {"target_mean_goodness":float(target_mean),"mean_goodness_before":before,"mean_goodness_after":after,"input_scale_factors":factors,"label_embedding_norms":norms}
 
 def dataset(config,seed):
     if config["dataset"]=="synthetic":
         if config["protocol"]!="smoke": raise ValueError("synthetic data is allowed only for explicit smoke protocol")
-        g=torch.Generator().manual_seed(seed); x=torch.randn(config.get("smoke_examples",128),3,32,32,generator=g); y=torch.randint(0,10,(len(x),),generator=g)
-        return TensorDataset(x,y),TensorDataset(x,y)
+        g=torch.Generator().manual_seed(seed); x=torch.randn(config.get("smoke_examples",128),3,32,32,generator=g); y=torch.arange(len(x))%10
+        ds=IndexedTensorDataset(x,y); ids=np.arange(len(y)); rng=np.random.default_rng(seed); tr=[]; va=[]
+        for cls in range(10):
+            ix=ids[y.numpy()==cls]; rng.shuffle(ix); n=max(1,min(len(ix)-1,int(.2*len(ix)))) if len(ix)>1 else len(ix); va.extend(ix[:n]); tr.extend(ix[n:])
+        return SubsetWithMetadata(ds,tr),SubsetWithMetadata(ds,va)
     if config["dataset"]!="cifar10": raise ValueError("implemented dataset is CIFAR-10; attach local extracted CIFAR-10 data")
     root=config.get("data_root")
     if not root: raise ValueError("set --data-root to a local CIFAR-10 directory; downloads are disabled")
     try: from torchvision.datasets import CIFAR10
     except Exception as e: raise RuntimeError(f"torchvision CIFAR-10 loader unavailable: {e}") from e
-    train=CIFAR10(root=root,train=True,download=False,transform=None); test=CIFAR10(root=root,train=False,download=False,transform=None)
+    train=CIFAR10(root=root,train=True,download=False,transform=None)
     # Deterministic class-stratified validation split, without touching official test data.
     rng=np.random.default_rng(seed); labels=np.asarray(train.targets); tr=[]; va=[]
     for cls in range(10):
         idx=np.flatnonzero(labels==cls); rng.shuffle(idx); n=max(1,int(.1*len(idx))); va.extend(idx[:n]); tr.extend(idx[n:])
     mean=torch.tensor((.4914,.4822,.4465))[:,None,None]; std=torch.tensor((.2470,.2435,.2616))[:,None,None]
     class Wrapped(torch.utils.data.Dataset):
-        def __init__(self,base,indices=None): self.base=base; self.indices=indices
+        def __init__(self,base,indices=None):
+            self.base=base; self.indices=list(range(len(base))) if indices is None else [int(i) for i in indices]
+            self.targets=[int(base.targets[i]) for i in self.indices]; self.sample_ids=list(self.indices)
         def __len__(self): return len(self.base) if self.indices is None else len(self.indices)
         def __getitem__(self,i):
-            if self.indices is not None: i=int(self.indices[i])
+            i=int(self.indices[i])
             im,y=self.base[i]; a=torch.from_numpy(np.asarray(im).copy()).permute(2,0,1).float()/255.; return (a-mean)/std,int(y)
-    return Wrapped(train,tr),Wrapped(train,va),Wrapped(test)
+    return Wrapped(train,tr),Wrapped(train,va)
 
-def eval_accuracy(model,loader,device,max_batches=None):
-    model.eval(); n=correct=0
+class SubsetWithMetadata(Subset):
+    def __init__(self,dataset,indices):
+        super().__init__(dataset,indices); self.targets=[dataset.targets[i] for i in indices]; self.sample_ids=[dataset.sample_ids[i] for i in indices]
+
+def evaluate_validation(model,loader,negative_labels,device):
+    """Full validation accuracy and paired task loss using fixed uniform wrong labels."""
+    model.eval(); n=correct=0; loss_sum=0.0; offset=0
     with torch.no_grad():
-        for i,(x,y) in enumerate(loader):
-            if max_batches and i>=max_batches: break
-            x=x.to(device); y=y.to(device); pred=model.candidate_scores(x).argmax(1); correct+=int((pred==y).sum()); n+=len(y)
-    return correct/n if n else float("nan")
+        for x,y in loader:
+            x=x.to(device); y=y.to(device); neg=negative_labels[offset:offset+len(y)].to(device); offset+=len(y)
+            pred=model.candidate_scores(x).argmax(1); correct+=int((pred==y).sum())
+            margins,_,_=model.margins(x,y,neg); task=pair_loss(torch.stack(margins).mean(0))
+            loss_sum+=float(task)*len(y); n+=len(y)
+    return (correct/n if n else float("nan"),loss_sum/n if n else float("nan"),n)
 
 def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False):
     cfg={**base_config,"data_root":data_root}; rid=job["run_id"]; rd=Path(out)/"runs"/rid; rd.mkdir(parents=True,exist_ok=True)
-    resolved={**job,"data_root":str(data_root) if data_root else None,"device":device,"schema_version":1,"block_definition":"each residual Linear weight; fixed stem/label embedding excluded","local_objective":"pair ranking" if job["method"]=="ranking_ffa" else job["method"],"diagnostic_mode":"eval","transport_assumptions":"fixed-width residual chain; LayerNorm-GELU; positive stabilizer"}
-    (rd/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); (rd/"environment.json").write_text(json.dumps(environment(),indent=2))
-    ds=dataset(cfg,job["seed"])
-    if len(ds)==2: train_ds,val_ds=ds; test_ds=None
-    else: train_ds,val_ds,test_ds=ds
-    gen=torch.Generator().manual_seed(job["seed"]+313); train_dl=DataLoader(train_ds,batch_size=job["batch_size"],shuffle=True,generator=gen,num_workers=0); val_dl=DataLoader(val_ds,batch_size=job["batch_size"],shuffle=False,num_workers=0)
+    ds=dataset(cfg,job["seed"]); train_ds,val_ds=ds
+    diag_per_class=int(cfg.get("diagnostic_per_class",2)); diag_indices,diag_ids=stratified_diagnostic_indices(val_ds,diag_per_class,job["seed"]+101)
+    diag_ds=Subset(val_ds,diag_indices); diag_dl=DataLoader(diag_ds,batch_size=len(diag_indices),shuffle=False,num_workers=0)
+    gen=torch.Generator().manual_seed(job["seed"]+313)
+    train_dl=DataLoader(train_ds,batch_size=job["batch_size"],shuffle=True,generator=gen,num_workers=0)
+    val_dl=DataLoader(val_ds,batch_size=job["batch_size"],shuffle=False,num_workers=0)
     torch.manual_seed(job["seed"]); device=torch.device(device)
-    model=TheoryResidualMLP(job["depth"],job["width"]).to(device); optim=torch.optim.SGD(model.blocks.parameters(),lr=job["lr"]); start=0; step=0
-    ckpt=rd/"checkpoint.pt"
-    cfg_hash=config_hash(resolved)
-    train_rows=[]; credit_rows=[]; layer_rows=[]
-    for name, target in (("training.csv", "training"), ("credit.csv", "credit"), ("layer.csv", "layer")):
+    if device.type=="cuda": torch.cuda.set_device(device)
+    model=TheoryResidualMLP(job["depth"],job["width"],norm_placement=cfg.get("norm_placement","post_linear"),label_embedding_norm=float(cfg.get("label_embedding_norm",1.0))).to(device)
+    dx,dy=next(iter(diag_dl)); dx=dx.to(device); dy=dy.to(device)
+    calibration=calibrate_initial_goodness(model,dx,dy,float(cfg.get("initial_goodness_target",job["width"])))
+    diagnostic_generator=torch.Generator().manual_seed(job["seed"]+919)
+    dneg=uniform_wrong_labels(dy.detach().cpu(),10,diagnostic_generator).to(device)
+    validation_generator=torch.Generator().manual_seed(job["seed"]+1217)
+    validation_negatives=uniform_wrong_labels(torch.as_tensor(val_ds.targets,dtype=torch.long),10,validation_generator)
+    with torch.no_grad():
+        _,dhp,dhn=model.margins(dx,dy,dneg)
+        threshold=float(torch.stack([torch.cat([model.goodness(a),model.goodness(b)]) for a,b in zip(dhp,dhn)]).mean())
+    if job["method"]!="threshold_ffa": threshold=float(cfg.get("threshold",threshold))
+    lr=float(job["base_lr"])*(job["depth"] if job["lr_scaling"]=="depth_scaled" else 1.0)
+    resolved={**job,"lr":lr,"base_lr":float(job["base_lr"]),"calibrated_threshold":threshold,"goodness_calibration":calibration,"norm_placement":model.norm_placement,"label_embedding_norm_target":model.label_embedding_norm,"initial_goodness_target":float(cfg.get("initial_goodness_target",job["width"])),"data_root":str(data_root) if data_root else None,"device":str(device),"schema_version":2,"block_definition":"each residual Linear weight; fixed stem/label embedding excluded","diagnostic_mode":"eval","diagnostic_split":"class-stratified validation batch","diagnostic_sample_ids":diag_ids,"diagnostic_negative_labels":dneg.detach().cpu().tolist(),"official_test_evaluation":"disabled for smoke, pilot and tuning","transport_assumptions":"fixed-width residual chain; primary GELU(LayerNorm(Wx)); positive stabilizer"}
+    (rd/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); (rd/"diagnostic_samples.json").write_text(json.dumps({"sample_ids":diag_ids,"positive_labels":dy.detach().cpu().tolist(),"negative_labels":dneg.detach().cpu().tolist(),"classes_covered":sorted(set(dy.detach().cpu().tolist()))},indent=2)); (rd/"environment.json").write_text(json.dumps(environment(),indent=2))
+    optim=torch.optim.SGD(model.blocks.parameters(),lr=lr); start=1; step=0; ckpt=rd/"checkpoint.pt"; cfg_hash=config_hash(resolved)
+    train_rows=[]; credit_rows=[]; layer_rows=[]; step_rows=[]; intervention_rows=[]
+    for name,target in (("training.csv","training"),("credit.csv","credit"),("layer.csv","layer"),("steps.csv","steps"),("interventions.csv","interventions")):
         existing=rd/name
         if resume and existing.exists():
-            with existing.open(newline="") as f:
-                old=list(csv.DictReader(f))
+            with existing.open(newline="",encoding="utf-8") as f: old=list(csv.DictReader(f))
             if target=="training": train_rows=old
             elif target=="credit": credit_rows=old
-            else: layer_rows=old
+            elif target=="layer": layer_rows=old
+            elif target=="steps": step_rows=old
+            else: intervention_rows=old
     if resume and ckpt.exists():
         state=torch.load(ckpt,map_location=device,weights_only=False)
         if state["config_hash"]!=cfg_hash: raise ValueError("checkpoint resolved-config hash mismatch")
-        model.load_state_dict(state["model"]); optim.load_state_dict(state["optimizer"]); start=state["epoch"]+1; step=state["step"]; restore_rng(state["rng"],gen)
+        model.load_state_dict(state["model"]); optim.load_state_dict(state["optimizer"]); start=max(1,int(state["epoch"])+1); step=int(state["step"]); restore_rng(state["rng"],gen,diagnostic_generator)
     start_time=time.monotonic(); status="ok"; err=None
     try:
-        for epoch in range(start,job["epochs"]):
+        diagnostic_epochs={0,1,5,*range(10,job["epochs"]+1,10),job["epochs"]}
+        def record_epoch(epoch,train_loss):
+            nonlocal train_rows,credit_rows,layer_rows,step_rows,intervention_rows
+            val_acc,val_loss,val_n=evaluate_validation(model,val_dl,validation_negatives,device)
+            row={"run_id":rid,"epoch":epoch,"step":step,"train_loss":train_loss,"val_loss":val_loss,"val_acc":val_acc,"test_acc_if_final":None,"lr":lr,"elapsed_sec":time.monotonic()-start_time,"validation_examples":val_n,"official_test_evaluated":False}
+            train_rows=[r for r in train_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[row]
+            if epoch in diagnostic_epochs:
+                kind="threshold" if job["method"]=="threshold_ffa" else "ranking"; gkind="actual_bp" if job["method"]=="aggregate_bp" else "actual_local"
+                diag=aggregate_diagnostics(model,dx,dy,dneg,local_kind=kind,threshold=threshold,gradient_kind=gkind,goodness_pairs=int(cfg.get("goodness_gram_pairs",2)))
+                meta={"run_id":rid,"epoch":epoch,"step":step,"diag_batch_id":"fixed_stratified_val","objective":"mean-layer paired ranking","gradient_kind":"actual_bp" if gkind=="actual_bp" else "raw local","D":diag.D,"O":diag.O,"CUE":diag.CUE,"B":diag.B,"Q":diag.Q,"V":diag.V,"X":diag.X,"B_over_O":diag.B/diag.O if diag.O is not None and diag.O>0 else None,"Q_over_O":diag.Q/diag.O if diag.O is not None and diag.O>0 else None,"V_over_O":diag.V/diag.O if diag.O is not None and diag.O>0 else None,"X_over_O":diag.X/diag.O if diag.O is not None and diag.O>0 else None,"ELC":diag.ELC,"ELC_per_layer":diag.ELC_per_layer,"ELC_valid":diag.ELC_valid,"ELC_invalid_reason":diag.ELC_invalid_reason,"zero_error_layers":diag.zero_error_layers,"balance_error_abs":diag.balance_error_abs,"balance_error_scaled":diag.balance_error_scaled,"terminal_residual":diag.terminal_residual,"valid":diag.valid,"invalid_reason":diag.invalid_reason,"diagnostic_sample_ids":json.dumps(diag_ids),"negative_labels":json.dumps(dneg.detach().cpu().tolist()),"norm_placement":model.norm_placement,"local_objective":kind}
+                credit_rows=[r for r in credit_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[meta]
+                layer_rows=[r for r in layer_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"diag_batch_id":"fixed_stratified_val",**v} for v in diag.layers]
+                intervention_epochs=set(int(v) for v in cfg.get("intervention_epochs",[1,5,job["epochs"]]))
+                if cfg.get("run_matched_norm",False) and epoch in intervention_epochs:
+                    task,blocks,local_g,task_b,direct_d=gradients_for_task_and_local(model,dx,dy,dneg,kind,threshold,actual_bp=(gkind=="actual_bp"))
+                    def task_fn():
+                        mm,_,_=model.margins(dx,dy,dneg)
+                        return pair_loss(torch.stack(mm).mean(0))
+                    matched=evaluate_matched_steps(model,task_fn,blocks,local_g,task_b,lr,compute_curvature=bool(cfg.get("directional_curvature",True)))
+                    step_rows=[r for r in step_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"diag_batch_id":"fixed_stratified_val","seed":job["seed"],"method":job["method"],**v} for v in matched]
+                    weighted=metric_interventions([[job["depth"]*q for q in block] for block in task_b],local_g,direct_d,job["depth"])
+                    intervention_rows=[r for r in intervention_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"seed":job["seed"],"method":job["method"],"paired_state_id":f"{rid}:{epoch}",**v} for v in weighted]
+            # Metrics reach disk atomically before the checkpoint advances its epoch.
+            atomic_csv(rd/"training.csv",train_rows,("run_id","epoch")); atomic_csv(rd/"credit.csv",credit_rows,("run_id","epoch")); atomic_csv(rd/"layer.csv",layer_rows,("run_id","epoch","layer_id")); atomic_csv(rd/"steps.csv",step_rows,("run_id","epoch","direction","alpha")); atomic_csv(rd/"interventions.csv",intervention_rows,("run_id","epoch","treatment"))
+            atomic_save({"model":model.state_dict(),"optimizer":optim.state_dict(),"epoch":epoch,"step":step,"rng":rng_state(gen,diagnostic_generator),"config_hash":cfg_hash,"resolved_config":resolved},ckpt)
+        if not (resume and ckpt.exists()):
+            record_epoch(0,None)
+        for epoch in range(start,job["epochs"]+1):
             model.train(); losses=[]
             for x,y in train_dl:
-                x=x.to(device); y=y.to(device); neg=torch.randint(0,10,y.shape,device=device); neg=torch.where(neg==y,(neg+1)%10,neg)
+                x=x.to(device); y=y.to(device); neg=uniform_wrong_labels(y,10)
                 if job["method"]=="aggregate_bp":
                     margins,_,_=model.margins(x,y,neg); loss=pair_loss(torch.stack(margins).mean(0)); optim.zero_grad(set_to_none=True); loss.backward(); optim.step()
                 else:
-                    # Raw local updates, each isolated at a detached incoming state.
                     if job["method"]=="threshold_ffa":
-                        hp=model.forward_chain(x,y,detach_between=True); hn=model.forward_chain(x,neg,detach_between=True)
-                        scores=[(model.goodness(a),model.goodness(b)) for a,b in zip(hp,hn)]
+                        hp=model.forward_chain(x,y,detach_between=True); hn=model.forward_chain(x,neg,detach_between=True); scores=[(model.goodness(a),model.goodness(b)) for a,b in zip(hp,hn)]
                     else: margins,_,_=model.margins(x,y,neg,detach_between=True)
                     optim.zero_grad(set_to_none=True); epoch_losses=[]
                     for j,block in enumerate(model.blocks):
-                        if job["method"]=="ranking_ffa": loss=pair_loss(margins[j])
-                        elif job["method"]=="threshold_ffa": loss=threshold_loss(*scores[j],float(cfg.get("threshold",2.0)))
-                        else: raise ValueError(f"unknown method {job['method']}")
+                        loss=pair_loss(margins[j]) if job["method"]=="ranking_ffa" else threshold_loss(*scores[j],threshold)
                         grads=torch.autograd.grad(loss,list(block.parameters()),retain_graph=True,allow_unused=True)
                         for p,g in zip(block.parameters(),grads): p.grad=None if g is None else g.detach()
                         epoch_losses.append(loss.detach())
                     optim.step(); loss=torch.stack(epoch_losses).mean()
                 losses.append(float(loss.detach())); step+=1
-            model.eval(); val_loss=[]
-            with torch.no_grad():
-                for i,(x,y) in enumerate(val_dl):
-                    if i>=8: break
-                    x=x.to(device); y=y.to(device); neg=(y+1)%10; m,_,_=model.margins(x,y,neg); val_loss.append(float(pair_loss(torch.stack(m).mean(0))))
-            accuracy=eval_accuracy(model,val_dl,device,max_batches=8) if epoch in (0,job["epochs"]-1) or epoch%5==0 else None
-            train_rows.append({"run_id":rid,"epoch":epoch+1,"step":step,"train_loss":float(np.mean(losses)),"val_loss":float(np.mean(val_loss)) if val_loss else None,"val_acc":accuracy,"test_acc_if_final":None,"lr":job["lr"],"elapsed_sec":time.monotonic()-start_time})
-            if epoch in (0,1,4) or (epoch+1)%5==0 or epoch==job["epochs"]-1:
-                x,y=next(iter(val_dl)); x=x.to(device); y=y.to(device); neg=(y+1)%10
-                kind="threshold" if job["method"]=="threshold_ffa" else "ranking"
-                gkind="actual_bp" if job["method"]=="aggregate_bp" else "actual_local"
-                diag=aggregate_diagnostics(model,x,y,neg,local_kind=kind,threshold=float(cfg.get("threshold",2.0)),gradient_kind=gkind)
-                row={"run_id":rid,"epoch":epoch+1,"step":step,"diag_batch_id":"fixed_val_first_batch","objective":"mean-layer paired ranking","gradient_kind":"actual_bp" if gkind=="actual_bp" else "raw local","D":diag.D,"O":diag.O,"CUE":diag.CUE,"B":diag.B,"Q":diag.Q,"V":diag.V,"X":diag.X,"B_over_O":diag.B/diag.O if diag.O else None,"Q_over_O":diag.Q/diag.O if diag.O else None,"V_over_O":diag.V/diag.O if diag.O else None,"X_over_O":diag.X/diag.O if diag.O else None,"ELC":diag.ELC,"ELC_per_layer":diag.ELC_per_layer,"zero_error_layers":diag.zero_error_layers,"balance_error_abs":diag.balance_error_abs,"balance_error_scaled":diag.balance_error_scaled,"terminal_residual":diag.terminal_residual,"valid":diag.valid,"invalid_reason":diag.invalid_reason}; credit_rows.append(row)
-                for layer in diag.layers: layer_rows.append({"run_id":rid,"epoch":epoch+1,"diag_batch_id":"fixed_val_first_batch",**layer})
-            atomic_save({"model":model.state_dict(),"optimizer":optim.state_dict(),"epoch":epoch,"step":step,"rng":rng_state(gen),"config_hash":cfg_hash,"resolved_config":resolved},ckpt)
+            record_epoch(epoch,float(np.mean(losses)))
             if max_hours is not None and (max_hours*3600-(time.monotonic()-start_time))<120: status="pending_budget"; break
-        if status=="ok" and test_ds is not None:
-            test_dl=DataLoader(test_ds,batch_size=job["batch_size"],shuffle=False,num_workers=0); test_acc=eval_accuracy(model,test_dl,device); train_rows[-1]["test_acc_if_final"]=test_acc
     except torch.cuda.OutOfMemoryError as e:
         status="oom"; err=f"{type(e).__name__}: {e}"; torch.cuda.empty_cache()
     except Exception as e: status="failed"; err=f"{type(e).__name__}: {e}"; (rd/"traceback.txt").write_text(traceback.format_exc())
-    for name,rows in (("training.csv",train_rows),("credit.csv",credit_rows),("layer.csv",layer_rows)):
-        if rows:
-            with (rd/name).open("w",newline="") as f: w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
-    st={"run_id":rid,"status":status,"error":err,"runtime_sec":time.monotonic()-start_time,"step":step,"completed_epochs":len(train_rows),"checkpoint":str(ckpt) if ckpt.exists() else None}; (rd/"status.json").write_text(json.dumps(st,indent=2)); return st
+    st={"run_id":rid,"status":status,"error":err,"runtime_sec":time.monotonic()-start_time,"step":step,"completed_epochs":max((int(r["epoch"]) for r in train_rows),default=-1),"checkpoint":str(ckpt) if ckpt.exists() else None,"peak_cuda_bytes":torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None,"official_test_evaluated":False}; (rd/"status.json").write_text(json.dumps(st,indent=2)); return st
 
 def main():
     ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest="cmd",required=True)
@@ -196,9 +284,11 @@ def main():
         rows=[]
         for st in statuses:
             j=metadata[st["run_id"]]
-            rows.append({**{k:j.get(k) for k in ("run_id","protocol","dataset","method","depth","width","seed","epochs","batch_size","lr","threshold","optimizer","data_split")},"n_params":None,"status":st["status"],"runtime_sec":st["runtime_sec"],"peak_cuda_bytes":None,"error":st.get("error")})
+            rows.append({**{k:j.get(k) for k in ("run_id","protocol","dataset","method","depth","width","seed","epochs","batch_size","base_lr","lr_scaling","threshold","optimizer","data_split")},"n_params":None,"status":st["status"],"runtime_sec":st["runtime_sec"],"peak_cuda_bytes":st.get("peak_cuda_bytes"),"error":st.get("error")})
         with (out/"runs.csv").open("w",newline="") as f:
             writer=csv.DictWriter(f,fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
     print(json.dumps(statuses,indent=2))
+    if c["protocol"]=="smoke" and (len(statuses)!=len(jobs) or any(s["status"]!="ok" for s in statuses)):
+        raise SystemExit("STRICT_SMOKE_FAIL: one or more smoke runs failed, OOMed, or remained pending")
 if __name__=="__main__": main()
 

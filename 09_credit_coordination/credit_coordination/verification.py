@@ -108,6 +108,72 @@ def v2_smoke(device="cpu"):
     if not math.isclose(r,rr,rel_tol=1e-10,abs_tol=1e-10): raise AssertionError("ELC sample-Gram convention mismatch")
     return {"status":"PASS","balance_error_abs":bal.balance_error_abs,"balance_error_scaled":bal.balance_error_scaled,"directional_fd_relative_error":fd_error,"depth_one_variation":one.V,"elc_pr_abs_error":abs(r-rr)}
 
+def dense_transport_reference():
+    """Independent float64 Jacobian/Phi reference for one tiny invertible residual chain."""
+    torch.manual_seed(447); dtype=torch.float64; L=3; dim=2
+    x=torch.randn(2,dim,dtype=dtype)*.2
+    W=[(torch.randn(dim,dim,dtype=dtype)*.04).requires_grad_() for _ in range(L)]
+    def run(weights):
+        h=x; outputs=[]
+        for w in weights:
+            h=h+torch.tanh(h@w.T)/L; outputs.append(h)
+        return outputs
+    hs=run(W); margins=[z[0].square().sum()-z[1].square().sum() for z in hs]
+    mbar=torch.stack(margins).mean().reshape(1); task=pair_loss(mbar)
+    b=torch.autograd.grad(task,W,retain_graph=True)
+    s=pair_residual(mbar)
+    g=[]; d=[]
+    for j in range(L):
+        h0=x if j==0 else hs[j-1].detach(); out=h0+torch.tanh(h0@W[j].T)/L
+        margin=out[0].square().sum()-out[1].square().sum(); loc=pair_loss(margin.reshape(1))
+        g.append(torch.autograd.grad(loc,W[j],retain_graph=True)[0])
+        d.append(torch.autograd.grad((s*margin).sum(),W[j],retain_graph=True)[0])
+    # Treat all layer activations as independent leaves; this yields direct r*_j.
+    leaves=[h.detach().requires_grad_(True) for h in hs]
+    leaf_m=[z[0].square().sum()-z[1].square().sum() for z in leaves]
+    leaf_task=pair_loss(torch.stack(leaf_m).mean().reshape(1))
+    r=torch.autograd.grad(leaf_task,leaves)
+    jacobians={}; dense_b=[]; dense_d=[]; max_j_error=0.0
+    for j in range(L):
+        dense_j_terms=[]
+        for k in range(j,L):
+            def output_of_theta(theta,k=k,j=j):
+                h=x
+                for ell in range(k+1):
+                    w=theta if ell==j else W[ell].detach()
+                    h=h+torch.tanh(h@w.T)/L
+                return h
+            J=torch.autograd.functional.jacobian(output_of_theta,W[j].detach(),vectorize=True).reshape(2*dim,-1)
+            jacobians[(k,j)]=J
+            dense_j_terms.append(J.T@r[k].reshape(-1))
+        bj=sum(dense_j_terms,torch.zeros_like(W[j]).reshape(-1)).reshape_as(W[j])
+        # r_j is partial T/partial h_j and carries the aggregate 1/L; the direct residual
+        # derivative d_j differentiates s*m_j without that averaging, hence multiply by L.
+        dj=(L*jacobians[(j,j)].T@r[j].reshape(-1)).reshape_as(W[j])
+        dense_b.append(bj); dense_d.append(dj)
+        max_j_error=max(max_j_error,float((bj-b[j]).abs().max()),float((dj-d[j]).abs().max()))
+    # Independently form A, B, P, and Phi for every example and block.
+    max_transport_error=0.0; min_abs_det=float("inf"); max_condition=0.0
+    identity=torch.eye(dim,dtype=dtype)
+    for sample in range(2):
+        P=identity.clone(); h=x[sample]
+        for j,w in enumerate(W):
+            w0=w.detach(); h0=h.detach()
+            A=torch.autograd.functional.jacobian(lambda z: torch.tanh(w0@z),h0,vectorize=True)
+            B=torch.autograd.functional.jacobian(lambda ww: torch.tanh(ww@h0),w0,vectorize=True).reshape(dim,-1)
+            F=identity+A/L; P=F@P
+            det=float(torch.linalg.det(P).abs()); cond=float(torch.linalg.cond(P)); min_abs_det=min(min_abs_det,det); max_condition=max(max_condition,cond)
+            if det<1e-10 or cond>1e6: raise AssertionError("dense transport reference requires an invertible well-conditioned P_j")
+            Phi=torch.linalg.solve(P,B)
+            max_transport_error=max(max_transport_error,float((P@Phi-B).abs().max()))
+            h=h+torch.tanh(w0@h)/L
+    dense_balance=balance_from_gradients([(L*v.detach(),) for v in dense_b],[(v.detach(),) for v in g],[(v.detach(),) for v in dense_d])
+    autograd_balance=balance_from_gradients([(L*v.detach(),) for v in b],[(v.detach(),) for v in g],[(v.detach(),) for v in d])
+    term_errors={key:abs(getattr(dense_balance,key)-getattr(autograd_balance,key)) for key in ("D","O","B","Q","V","X")}
+    if max_j_error>1e-10 or max_transport_error>1e-10 or max(term_errors.values())>1e-10:
+        raise AssertionError(f"dense transport/reference mismatch: jac={max_j_error} transport={max_transport_error} terms={term_errors}")
+    return {"status":"PASS","jacobian_gradient_max_abs_error":max_j_error,"P_Phi_identity_max_abs_error":max_transport_error,"individual_balance_term_abs_errors":term_errors,"minimum_abs_det_P":min_abs_det,"maximum_condition_P":max_condition,"dense_transport_matrices":sum(1 for _ in jacobians)}
+
 def v3_profiles():
     # Homogeneous finite-credit inequality under constant PSD geometry.
     rng=np.random.default_rng(90210); min_cue=float("inf"); tested=0
@@ -117,7 +183,7 @@ def v3_profiles():
             num=float(np.sum(S*a)); den=float(np.sum(np.linalg.norm(S,axis=1)*np.linalg.norm(a,axis=1)))
             if den<=1e-15: continue
             cue=num/den; min_cue=min(min_cue,cue); tested+=1
-            if cue < 1/(2*L)-1e-12: raise AssertionError(f"homogeneous lower bound failed at L={L}: CUE={cue}")
+            if cue < 1/(L+1)-1e-12: raise AssertionError(f"homogeneous lower bound failed at L={L}: CUE={cue}")
     # Continuous-depth integral, independently by dense trapezoidal quadrature and discretization.
     from numpy import sin,cos,pi
     def quad_case(L,kind):
@@ -148,11 +214,11 @@ def v3_profiles():
     schedules=[np.ones(8),np.geomspace(.5,2,8),np.geomspace(2,.5,8)]
     for eta in schedules:
         if np.any(eta<=0): raise AssertionError("schedule must be positive")
-    return {"status":"PASS","homogeneous_profiles":tested,"homogeneous_min_observed_cue":min_cue,"bound_scope":"finite random profiles checked; not a universal proof","continuous_profiles":cont,"rotating_range_rank":1,"rotating_negative_eigenvalue_min":min(eigmins),"positive_scalar_schedules_checked":len(schedules),"schedule_scope":"finite schedules checked; analytic obstruction remains mathematical"}
+    return {"status":"PASS","homogeneous_profiles":tested,"homogeneous_min_observed_cue":min_cue,"homogeneous_lower_bound_checked":"1/(L+1)","bound_scope":"finite random profiles checked; not a universal proof","continuous_profiles":cont,"rotating_range_rank":1,"rotating_negative_eigenvalue_min":min(eigmins),"positive_scalar_schedules_checked":len(schedules),"schedule_scope":"finite schedules checked; analytic obstruction remains mathematical"}
 
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--device",default="cpu"); ap.add_argument("--dtype",default="float64"); ap.add_argument("--out",type=Path,default=Path("results/verification")); a=ap.parse_args()
     if a.device.startswith("cuda") and not torch.cuda.is_available(): raise SystemExit("CUDA requested but unavailable")
-    print(json.dumps({"V1":run_v1(a.out,a.device),"V2":v2_smoke(a.device),"V3":v3_profiles()},indent=2))
+    print(json.dumps({"V1":run_v1(a.out,a.device),"V2":v2_smoke(a.device),"V2_dense_transport":dense_transport_reference(),"V3":v3_profiles()},indent=2))
 if __name__=="__main__": main()
 

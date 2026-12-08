@@ -9,5 +9,10 @@
   "width": 64,
   "batch_size": 32,
   "lr": 0.001,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 64.0,
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 2,
   "threshold": 2.0
 }
