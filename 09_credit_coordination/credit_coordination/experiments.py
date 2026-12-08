@@ -27,8 +27,11 @@ def load_config(p):
     if c["protocol"] not in ("theory_aligned","smoke"): raise ValueError("only theory_aligned and explicit smoke protocols are implemented")
     return c
 def config_hash(obj): return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()[:16]
-def run_id(c,upstream="unknown"):
-    return config_hash({"upstream_commit":upstream,**c})
+def behavior_config(config):
+    return {k:v for k,v in config.items() if k not in {"methods","depths","seeds"}}
+def run_id(c,upstream="unknown",config=None):
+    job={k:v for k,v in c.items() if k!="run_id"}
+    return config_hash({"upstream_commit":upstream,"job":job,"experiment_config":behavior_config(config or {})})
 def make_jobs(c):
     scalings=c.get("lr_scalings",["fixed"])
     if any(v not in ("fixed","depth_scaled") for v in scalings): raise ValueError("lr_scalings accepts fixed and depth_scaled")
@@ -36,7 +39,7 @@ def make_jobs(c):
 def plan_jobs(config_path,out,only_runs=None):
     c=load_config(config_path); jobs=make_jobs(c)
     commit=upstream_commit()
-    for j in jobs: j["run_id"]=run_id(j,commit)
+    for j in jobs: j["run_id"]=run_id(j,commit,c)
     if only_runs: jobs=[j for j in jobs if j["run_id"] in set(only_runs.split(","))]
     out=Path(out); out.mkdir(parents=True,exist_ok=True); (out/"plan.json").write_text(json.dumps({"config":c,"runs":jobs,"unresolved_adapters":["native CNN3/6/9 E7","spectral intervention E5","grouped locality E6","ResNet detached readout adapter E7 optional"],"note":"Theory-aligned residual MLP adaptation; no upstream native training code modified."},indent=2))
     print(f"Planned {len(jobs)} runs")
@@ -62,6 +65,15 @@ def restore_rng(s,loader_gen,diagnostic_gen=None):
         torch.cuda.set_rng_state_all(s["cuda"])
     elif torch.cuda.is_available(): raise RuntimeError("checkpoint has no CUDA RNG state; refusing a non-reproducible CUDA resume")
     if diagnostic_gen is not None and s.get("diagnostic") is not None: diagnostic_gen.set_state(s["diagnostic"])
+def initialize_cuda_device(device):
+    device=torch.device(device)
+    if device.type!="cuda": return device
+    if not torch.cuda.is_available(): raise RuntimeError("CUDA requested but unavailable")
+    torch.cuda.init()
+    index=torch.cuda.current_device() if device.index is None else int(device.index)
+    torch.cuda.set_device(index)
+    torch.cuda.reset_peak_memory_stats(index)
+    return torch.device("cuda",index)
 def atomic_save(payload,path):
     path=Path(path); tmp=path.with_suffix(path.suffix+".tmp"); torch.save(payload,tmp); os.replace(tmp,path)
 
@@ -167,22 +179,28 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
     gen=torch.Generator().manual_seed(job["seed"]+313)
     train_dl=DataLoader(train_ds,batch_size=job["batch_size"],shuffle=True,generator=gen,num_workers=0)
     val_dl=DataLoader(val_ds,batch_size=job["batch_size"],shuffle=False,num_workers=0)
-    torch.manual_seed(job["seed"]); device=torch.device(device)
-    if device.type=="cuda": torch.cuda.set_device(device)
+    torch.manual_seed(job["seed"]); device=initialize_cuda_device(device)
     model=TheoryResidualMLP(job["depth"],job["width"],norm_placement=cfg.get("norm_placement","post_linear"),label_embedding_norm=float(cfg.get("label_embedding_norm",1.0))).to(device)
     dx,dy=next(iter(diag_dl)); dx=dx.to(device); dy=dy.to(device)
-    calibration=calibrate_initial_goodness(model,dx,dy,float(cfg.get("initial_goodness_target",job["width"])))
+    calibration_per_class=int(cfg.get("calibration_per_class",1))
+    calibration_indices,calibration_ids=stratified_diagnostic_indices(train_ds,calibration_per_class,job["seed"]+211)
+    calibration_dl=DataLoader(Subset(train_ds,calibration_indices),batch_size=len(calibration_indices),shuffle=False,num_workers=0)
+    cx,cy=next(iter(calibration_dl)); cx=cx.to(device); cy=cy.to(device)
+    calibration=calibrate_initial_goodness(model,cx,cy,float(cfg.get("initial_goodness_target",job["width"])))
     diagnostic_generator=torch.Generator().manual_seed(job["seed"]+919)
     dneg=uniform_wrong_labels(dy.detach().cpu(),10,diagnostic_generator).to(device)
     validation_generator=torch.Generator().manual_seed(job["seed"]+1217)
     validation_negatives=uniform_wrong_labels(torch.as_tensor(val_ds.targets,dtype=torch.long),10,validation_generator)
     with torch.no_grad():
-        _,dhp,dhn=model.margins(dx,dy,dneg)
+        calibration_negatives=uniform_wrong_labels(cy.detach().cpu(),10,torch.Generator().manual_seed(job["seed"]+221)).to(device)
+        _,dhp,dhn=model.margins(cx,cy,calibration_negatives)
         threshold=float(torch.stack([torch.cat([model.goodness(a),model.goodness(b)]) for a,b in zip(dhp,dhn)]).mean())
     if job["method"]!="threshold_ffa": threshold=float(cfg.get("threshold",threshold))
     lr=float(job["base_lr"])*(job["depth"] if job["lr_scaling"]=="depth_scaled" else 1.0)
-    resolved={**job,"lr":lr,"base_lr":float(job["base_lr"]),"calibrated_threshold":threshold,"goodness_calibration":calibration,"norm_placement":model.norm_placement,"label_embedding_norm_target":model.label_embedding_norm,"initial_goodness_target":float(cfg.get("initial_goodness_target",job["width"])),"data_root":str(data_root) if data_root else None,"device":str(device),"schema_version":2,"block_definition":"each residual Linear weight; fixed stem/label embedding excluded","diagnostic_mode":"eval","diagnostic_split":"class-stratified validation batch","diagnostic_sample_ids":diag_ids,"diagnostic_negative_labels":dneg.detach().cpu().tolist(),"official_test_evaluation":"disabled for smoke, pilot and tuning","transport_assumptions":"fixed-width residual chain; primary GELU(LayerNorm(Wx)); positive stabilizer"}
-    (rd/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); (rd/"diagnostic_samples.json").write_text(json.dumps({"sample_ids":diag_ids,"positive_labels":dy.detach().cpu().tolist(),"negative_labels":dneg.detach().cpu().tolist(),"classes_covered":sorted(set(dy.detach().cpu().tolist()))},indent=2)); (rd/"environment.json").write_text(json.dumps(environment(),indent=2))
+    exp_cfg=behavior_config(cfg)
+    exp_id=config_hash({"experiment_config":exp_cfg,"job":{k:v for k,v in job.items() if k not in {"run_id","seed"}}})
+    resolved={**job,"lr":lr,"base_lr":float(job["base_lr"]),"calibrated_threshold":threshold,"goodness_calibration":calibration,"norm_placement":model.norm_placement,"label_embedding_norm_target":model.label_embedding_norm,"initial_goodness_target":float(cfg.get("initial_goodness_target",job["width"])),"experiment_config":cfg,"experiment_config_id":exp_id,"calibration_sample_ids":calibration_ids,"calibration_labels":cy.detach().cpu().tolist(),"data_root":str(data_root) if data_root else None,"device":str(device),"schema_version":3,"block_definition":"each residual Linear weight; fixed stem and label embedding excluded","diagnostic_mode":"eval","diagnostic_split":"fixed class-stratified validation batch","diagnostic_sample_ids":diag_ids,"diagnostic_negative_labels":dneg.detach().cpu().tolist(),"official_test_evaluation":"disabled for smoke, pilot and tuning","transport_assumptions":"fixed-width residual chain; primary GELU(LayerNorm(Wx)); positive stabilizer"}
+    (rd/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); (rd/"diagnostic_samples.json").write_text(json.dumps({"sample_ids":diag_ids,"positive_labels":dy.detach().cpu().tolist(),"negative_labels":dneg.detach().cpu().tolist(),"classes_covered":sorted(set(dy.detach().cpu().tolist()))},indent=2)); (rd/"calibration_samples.json").write_text(json.dumps({"sample_ids":calibration_ids,"labels":cy.detach().cpu().tolist(),"split":"training"},indent=2)); (rd/"environment.json").write_text(json.dumps(environment(),indent=2))
     optim=torch.optim.SGD(model.blocks.parameters(),lr=lr); start=1; step=0; ckpt=rd/"checkpoint.pt"; cfg_hash=config_hash(resolved)
     train_rows=[]; credit_rows=[]; layer_rows=[]; step_rows=[]; intervention_rows=[]
     for name,target in (("training.csv","training"),("credit.csv","credit"),("layer.csv","layer"),("steps.csv","steps"),("interventions.csv","interventions")):
@@ -195,7 +213,7 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
             elif target=="steps": step_rows=old
             else: intervention_rows=old
     if resume and ckpt.exists():
-        state=torch.load(ckpt,map_location=device,weights_only=False)
+        state=torch.load(ckpt,map_location="cpu",weights_only=False)
         if state["config_hash"]!=cfg_hash: raise ValueError("checkpoint resolved-config hash mismatch")
         model.load_state_dict(state["model"]); optim.load_state_dict(state["optimizer"]); start=max(1,int(state["epoch"])+1); step=int(state["step"]); restore_rng(state["rng"],gen,diagnostic_generator)
     start_time=time.monotonic(); status="ok"; err=None
@@ -209,6 +227,9 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
             if epoch in diagnostic_epochs:
                 kind="threshold" if job["method"]=="threshold_ffa" else "ranking"; gkind="actual_bp" if job["method"]=="aggregate_bp" else "actual_local"
                 diag=aggregate_diagnostics(model,dx,dy,dneg,local_kind=kind,threshold=threshold,gradient_kind=gkind,goodness_pairs=int(cfg.get("goodness_gram_pairs",2)))
+                tolerance=float(cfg.get("diagnostic_balance_tolerance",1e-7))
+                if not np.isfinite(diag.balance_error_scaled) or diag.balance_error_scaled>tolerance:
+                    raise RuntimeError(f"diagnostic balance tolerance failed: observed={diag.balance_error_scaled}, tolerance={tolerance}")
                 meta={"run_id":rid,"epoch":epoch,"step":step,"diag_batch_id":"fixed_stratified_val","objective":"mean-layer paired ranking","gradient_kind":"actual_bp" if gkind=="actual_bp" else "raw local","D":diag.D,"O":diag.O,"CUE":diag.CUE,"B":diag.B,"Q":diag.Q,"V":diag.V,"X":diag.X,"B_over_O":diag.B/diag.O if diag.O is not None and diag.O>0 else None,"Q_over_O":diag.Q/diag.O if diag.O is not None and diag.O>0 else None,"V_over_O":diag.V/diag.O if diag.O is not None and diag.O>0 else None,"X_over_O":diag.X/diag.O if diag.O is not None and diag.O>0 else None,"ELC":diag.ELC,"ELC_per_layer":diag.ELC_per_layer,"ELC_valid":diag.ELC_valid,"ELC_invalid_reason":diag.ELC_invalid_reason,"zero_error_layers":diag.zero_error_layers,"balance_error_abs":diag.balance_error_abs,"balance_error_scaled":diag.balance_error_scaled,"terminal_residual":diag.terminal_residual,"valid":diag.valid,"invalid_reason":diag.invalid_reason,"diagnostic_sample_ids":json.dumps(diag_ids),"negative_labels":json.dumps(dneg.detach().cpu().tolist()),"norm_placement":model.norm_placement,"local_objective":kind}
                 credit_rows=[r for r in credit_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[meta]
                 layer_rows=[r for r in layer_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"diag_batch_id":"fixed_stratified_val",**v} for v in diag.layers]
@@ -265,7 +286,7 @@ def main():
     else:
         jobs=make_jobs(c)
         commit=upstream_commit()
-        for j in jobs: j["run_id"]=run_id(j,commit)
+        for j in jobs: j["run_id"]=run_id(j,commit,c)
         if a.only_runs: jobs=[j for j in jobs if j["run_id"] in set(a.only_runs.split(","))]
         Path(a.out).mkdir(parents=True,exist_ok=True); (Path(a.out)/"plan.json").write_text(json.dumps({"config":c,"runs":jobs,"unresolved_adapters":["native CNN3/6/9 E7","spectral intervention E5","grouped locality E6"],"note":"Theory-aligned residual MLP adaptation."},indent=2))
         print(f"Planned {len(jobs)} filtered runs")
@@ -288,7 +309,7 @@ def main():
         with (out/"runs.csv").open("w",newline="") as f:
             writer=csv.DictWriter(f,fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
     print(json.dumps(statuses,indent=2))
-    if c["protocol"]=="smoke" and (len(statuses)!=len(jobs) or any(s["status"]!="ok" for s in statuses)):
-        raise SystemExit("STRICT_SMOKE_FAIL: one or more smoke runs failed, OOMed, or remained pending")
+    if (c["protocol"]=="smoke" or c.get("strict_smoke",False)) and (len(statuses)!=len(jobs) or any(s["status"]!="ok" for s in statuses)):
+        raise SystemExit("STRICT_SMOKE_FAIL: one or more strict preflight runs failed, OOMed, or remained pending")
 if __name__=="__main__": main()
 

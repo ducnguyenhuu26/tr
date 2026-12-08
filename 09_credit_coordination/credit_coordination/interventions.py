@@ -15,7 +15,9 @@ def matched_norm_directions(g:TensorBlocks,b:TensorBlocks):
     oracle=[]; errors=[]
     for gj,bj in zip(g,b):
         ng,nb=_norm(gj),_norm(bj)
-        uj=[(x*(ng/nb).to(x.dtype) if float(nb)>0 else x.detach().clone()) for x in bj]
+        # A zero task-gradient block has no oracle direction. Fall back to that
+        # block's local direction so the matched-norm comparison stays defined.
+        uj=[(x*(ng/nb).to(x.dtype) if float(nb)>0 else y.detach().clone()) for x,y in zip(bj,gj)]
         oracle.append(uj); errors.append(abs(float(_norm(uj)-ng)))
     return oracle,errors
 
@@ -66,17 +68,20 @@ def evaluate_matched_steps(model,task_fn:Callable[[],torch.Tensor],block_params:
     return rows
 
 def metric_interventions(p:TensorBlocks,g:TensorBlocks,d:TensorBlocks,depth:int):
-    """Bounded depth weights, normalized to mean eta=1 to preserve the mean update scale."""
+    """Bounded depth weights with the actual weighted update-direction norm preserved."""
     if depth!=len(p) or len(g)!=depth or len(d)!=depth: raise ValueError("intervention depth mismatch")
     schedules={"uniform":torch.ones(depth,dtype=torch.float64),"increasing_bounded":torch.linspace(.5,1.5,depth,dtype=torch.float64),"decreasing_bounded":torch.linspace(1.5,.5,depth,dtype=torch.float64)}
+    baseline_sq=sum(float(_dot(gj,gj)) for gj in g); baseline_norm=math.sqrt(max(baseline_sq,0.0))
     rows=[]
     for name,eta in schedules.items():
-        eta=eta/eta.mean(); raw_D=raw_O=0.0
+        weighted_sq=sum(float(eta[j])**2*float(_dot(g[j],g[j])) for j in range(depth))
+        scale=math.sqrt(baseline_sq/weighted_sq) if weighted_sq>0 and baseline_sq>0 else 1.0
+        eta=eta*scale; weighted_norm=math.sqrt(max(sum(float(eta[j])**2*float(_dot(g[j],g[j])) for j in range(depth)),0.0)); raw_D=raw_O=0.0
         for j in range(depth): raw_D+=float(eta[j])*float(_dot(p[j],g[j])); raw_O+=float(eta[j])*float(_norm(p[j])*_norm(g[j]))
         B=float(eta[0])*.5*float(_dot(p[0],p[0])); Q=.5*sum(float(eta[j])*float(_dot(d[j],d[j])) for j in range(depth))
         V=.5*sum(float(eta[j])*float(_dot(p[j],p[j]))-float(eta[j-1])*float(_dot([a-b for a,b in zip(p[j-1],d[j-1])],[a-b for a,b in zip(p[j-1],d[j-1])])) for j in range(1,depth))
         X=sum(float(eta[j])*float(_dot(p[j],[a-b for a,b in zip(g[j],d[j])])) for j in range(depth))
-        rows.append({"treatment":name,"eta":eta.tolist(),"D":raw_D,"O":raw_O,"CUE":raw_D/raw_O if raw_O>0 else None,"B":B,"Q":Q,"V":V,"X":X,"mean_update_scale":float(eta.mean()),"total_update_budget_preserved":True})
+        rows.append({"treatment":name,"eta":eta.tolist(),"D":raw_D,"O":raw_O,"CUE":raw_D/raw_O if raw_O>0 else None,"B":B,"Q":Q,"V":V,"X":X,"normalization_scale":scale,"baseline_update_direction_norm":baseline_norm,"weighted_update_direction_norm":weighted_norm,"update_norm_ratio":weighted_norm/baseline_norm if baseline_norm>0 else 1.0,"total_update_budget_preserved":math.isclose(weighted_norm,baseline_norm,rel_tol=1e-10,abs_tol=1e-12)})
     return rows
 
 def gradients_for_task_and_local(model,x,y_pos,y_neg,local_kind="ranking",threshold=2.0,actual_bp=False):

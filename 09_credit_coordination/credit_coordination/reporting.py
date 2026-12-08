@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse,csv,json,zipfile,math
+import argparse,csv,json,zipfile,math,hashlib
 from pathlib import Path
 import numpy as np
 
@@ -28,6 +28,11 @@ def report(input_dir,out_dir):
         if "report" in p.parts: continue
         try: run_meta[p.parent.name]=json.loads(p.read_text())
         except Exception: pass
+    statuses_by_run={s.get("run_id"):s for s in statuses if s.get("run_id")}
+    def is_complete(rid):
+        meta=run_meta.get(rid,{}); state=statuses_by_run.get(rid,{})
+        try: return state.get("status")=="ok" and int(state.get("completed_epochs",-1))>=int(meta["epochs"])
+        except (KeyError,TypeError,ValueError): return False
     def number(v):
         try:
             q=float(v)
@@ -35,10 +40,15 @@ def report(input_dir,out_dir):
         except (TypeError,ValueError): return None
     run_values={}
     def base_key(meta):
-        return (meta.get("protocol"),meta.get("dataset"),meta.get("method"),meta.get("depth"),meta.get("width"),meta.get("lr_scaling","fixed"))
+        exp_id=meta.get("experiment_config_id")
+        if exp_id is None:
+            exp_id=hashlib.sha256(json.dumps({k:meta.get(k) for k in ("protocol","dataset","method","depth","width","epochs","batch_size","lr","base_lr","threshold","lr_scaling","experiment_config")},sort_keys=True,default=str).encode()).hexdigest()[:16]
+        return (exp_id,meta.get("protocol"),meta.get("dataset"),meta.get("method"),meta.get("depth"),meta.get("width"),meta.get("epochs"),meta.get("batch_size"),meta.get("lr"),meta.get("base_lr"),meta.get("threshold"),meta.get("lr_scaling","fixed"))
     def add_run_values(rows,metrics,condition_fn):
         for rid in {r.get("run_id") for r in rows}:
+            if not is_complete(rid): continue
             rr=[r for r in rows if r.get("run_id")==rid]; meta=run_meta.get(rid,{})
+            if meta.get("seed") is None: continue
             base=base_key(meta)
             for condition,subset in condition_fn(rr):
                 for metric in metrics:
@@ -56,9 +66,11 @@ def report(input_dir,out_dir):
         return list(groups.items())
     add_run_values(credit,("CUE","D","O","B","Q","V","X","ELC","ELC_per_layer"),lambda rr:[("credit_checkpoints",rr)])
     for rid in {r.get("run_id") for r in training}:
+        if not is_complete(rid): continue
         rr=[r for r in training if r.get("run_id")==rid]
-        if not rr: continue
-        final=[max(rr,key=lambda r:int(r.get("epoch",-1)))]; meta=run_meta.get(rid,{})
+        meta=run_meta.get(rid,{})
+        if not rr or meta.get("seed") is None: continue
+        final=[max(rr,key=lambda r:int(r.get("epoch",-1)))]
         base=base_key(meta)
         for metric in ("val_acc","val_loss"):
             value=number(final[0].get(metric))
@@ -66,10 +78,14 @@ def report(input_dir,out_dir):
     add_run_values(steps,("actual_reduction","predicted_reduction","curvature"),step_conditions)
     add_run_values(interventions,("CUE","D","O","B","Q","V","X"),intervention_conditions)
     seed_rows=[]; bootstrap_rng=np.random.default_rng(20261208)
-    for ((protocol,dataset,method,depth,width,scaling),condition,metric),per_run in sorted(run_values.items(),key=str):
-        observations=sorted(per_run.values(),key=lambda v:str(v[0])); values=np.asarray([v for _,v,_ in observations],dtype=float); n=len(values)
+    for ((exp_id,protocol,dataset,method,depth,width,epochs,batch_size,lr,base_lr,threshold,scaling),condition,metric),per_run in sorted(run_values.items(),key=str):
+        # Duplicate completed runs with the same seed are one statistical unit.
+        by_seed={}
+        for seed,value,count in per_run.values(): by_seed.setdefault(seed,[]).append((value,count))
+        observations=sorted(((seed,float(np.mean([v for v,_ in vals])),sum(c for _,c in vals)) for seed,vals in by_seed.items()),key=lambda v:str(v[0]))
+        values=np.asarray([v for _,v,_ in observations],dtype=float); n=len(values)
         boot=np.asarray([bootstrap_rng.choice(values,size=n,replace=True).mean() for _ in range(2000)]) if n else np.asarray([])
-        seed_rows.append({"protocol":protocol,"dataset":dataset,"method":method,"depth":depth,"width":width,"lr_scaling":scaling,"condition":condition,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n else None,"observations_before_seed_aggregation":sum(count for _,_,count in observations)})
+        seed_rows.append({"experiment_config_id":exp_id,"protocol":protocol,"dataset":dataset,"method":method,"depth":depth,"width":width,"epochs":epochs,"batch_size":batch_size,"lr":lr,"base_lr":base_lr,"threshold":threshold,"lr_scaling":scaling,"condition":condition,"metric":metric,"n_seeds":n,"seed_ids":json.dumps([s for s,_,_ in observations]),"mean":float(values.mean()) if n else None,"std":float(values.std(ddof=1)) if n>1 else None,"bootstrap_95_low":float(np.quantile(boot,.025)) if n else None,"bootstrap_95_high":float(np.quantile(boot,.975)) if n else None,"observations_before_seed_aggregation":sum(count for _,_,count in observations)})
     if seed_rows:
         with (out/"seed_statistics.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=list(seed_rows[0])); w.writeheader(); w.writerows(seed_rows)

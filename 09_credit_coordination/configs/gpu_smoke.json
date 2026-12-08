@@ -14,5 +14,7 @@
   "initial_goodness_target": 64.0,
   "diagnostic_per_class": 2,
   "goodness_gram_pairs": 2,
-  "threshold": 2.0
+  "threshold": 2.0,
+  "strict_smoke": true,
+  "diagnostic_balance_tolerance": 1e-7
 }
