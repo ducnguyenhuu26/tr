@@ -199,10 +199,9 @@ def test_cuda_device_forms_initialize_and_reset_peak_per_run(monkeypatch):
 def test_smoke_failure_is_propagated(monkeypatch,tmp_path):
     import json,sys
     import credit_coordination.experiments as exp
-    cfg={"protocol":"smoke","dataset":"synthetic","methods":["ranking_ffa"],"depths":[2],"seeds":[0],"epochs":1,"width":4,"batch_size":4,"lr":.001}
+    cfg={"protocol":"smoke","dataset":"synthetic","smoke_examples":0,"methods":["ranking_ffa"],"depths":[2],"seeds":[0],"epochs":1,"width":4,"batch_size":4,"lr":.001}
     path=tmp_path/"smoke.json"; path.write_text(json.dumps(cfg))
     monkeypatch.setattr(sys,"argv",["experiments","run","--config",str(path),"--out",str(tmp_path/"out"),"--device","cpu"])
-    monkeypatch.setattr(exp,"execute_job",lambda job,*args,**kwargs:{"run_id":job["run_id"],"status":"failed","runtime_sec":0,"error":"fixture"})
     try:
         exp.main()
     except SystemExit as e:
@@ -216,7 +215,6 @@ def test_cifar_gpu_smoke_failure_is_propagated(monkeypatch,tmp_path):
     cfg={"protocol":"theory_aligned","dataset":"cifar10","methods":["ranking_ffa"],"depths":[4],"seeds":[0],"epochs":1,"width":4,"batch_size":4,"lr":.001,"strict_smoke":True}
     path=tmp_path/"gpu_smoke.json"; path.write_text(json.dumps(cfg))
     monkeypatch.setattr(sys,"argv",["experiments","run","--config",str(path),"--out",str(tmp_path/"gpu_out"),"--device","cpu"])
-    monkeypatch.setattr(exp,"execute_job",lambda job,*args,**kwargs:{"run_id":job["run_id"],"status":"failed","runtime_sec":0,"error":"fixture"})
     try: exp.main()
     except SystemExit as e: assert "STRICT_SMOKE_FAIL" in str(e)
     else: raise AssertionError("strict CIFAR GPU smoke failure did not propagate")
@@ -243,18 +241,18 @@ def test_reporting_bootstraps_seed_units_and_keeps_missing_values(tmp_path):
         (rd/"status.json").write_text(json.dumps({"run_id":rid,"status":status,"completed_epochs":done}))
         (rd/"training.csv").write_text("run_id,epoch,val_acc,val_loss\n"+f"{rid},0,0.1,2.0\n{rid},1,{acc},1.0\n")
         (rd/"credit.csv").write_text("run_id,epoch,CUE,ELC\n"+f"{rid},0,{cues[0]},\n{rid},1,{cues[1]},\n")
-        (rd/"steps.csv").write_text("run_id,direction,alpha_multiplier,actual_reduction,predicted_reduction,curvature\n"+f"{rid},matched_norm_oracle,1,{step},{step},-0.2\n")
+        (rd/"steps.csv").write_text("run_id,epoch,direction,alpha_multiplier,actual_reduction,predicted_reduction,curvature\n"+f"{rid},1,matched_norm_oracle,1,{step},{step},-0.2\n")
         (rd/"interventions.csv").write_text("run_id,treatment,CUE,D,O,B,Q,V,X\n"+f"{rid},uniform,0.8,1,2,3,4,5,6\n")
     result=report(root,out)
     assert result["seed_statistics_rows"]>=5
     with (out/"seed_statistics.csv").open(newline="") as f: rows=list(csv.DictReader(f))
-    cue=next(r for r in rows if r["condition"]=="credit_checkpoints" and r["metric"]=="CUE")
-    assert math.isclose(float(cue["mean"]),.5,abs_tol=1e-12) and cue["n_seeds"]=="2" and cue["epochs"]=="1" and cue["base_lr"]=="0.01"
+    cue=next(r for r in rows if r["condition"]=="epoch=1" and r["metric"]=="CUE")
+    assert math.isclose(float(cue["mean"]),.6,abs_tol=1e-12) and cue["n_seeds"]=="2" and cue["epochs"]=="1" and cue["base_lr"]=="0.01"
     assert any(r["metric"]=="CUE" and r["epochs"]=="1" and r["base_lr"]=="0.02" and r["n_seeds"]=="1" for r in rows)
     assert any(r["metric"]=="CUE" and r["epochs"]=="2" and r["base_lr"]=="0.01" and r["n_seeds"]=="1" for r in rows)
     val=next(r for r in rows if r["condition"]=="final_validation" and r["metric"]=="val_acc")
     assert math.isclose(float(val["mean"]),.625,abs_tol=1e-12)
-    step=next(r for r in rows if r["condition"]=="matched_norm_oracle@alpha_mult=1" and r["metric"]=="actual_reduction")
+    step=next(r for r in rows if r["condition"]=="epoch=1|matched_norm_oracle@alpha_mult=1" and r["metric"]=="actual_reduction")
     assert math.isclose(float(step["mean"]),.2,abs_tol=1e-12)
     assert not any(r["metric"]=="ELC" for r in rows)
     with (out/"credit.csv").open(newline="") as f: saved=list(csv.DictReader(f))

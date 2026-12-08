@@ -74,16 +74,24 @@ class RankingCNN(nn.Module):
             h=block(h); outputs.append(h)
         return outputs
     def goodness(self,h): return h.square().sum(1).mean((1,2))
-    def margins(self,x,y_pos,y_neg,detach_between=False):
-        pos=self.forward_chain(x,y_pos,detach_between); neg=self.forward_chain(x,y_neg,detach_between)
+    def block_parameters(self,index):
+        """Unique parameter ownership; every trainable stem parameter is block zero."""
+        params=list(self.blocks[index].parameters())
+        if index==0 and hasattr(self,"stem"): params=[*self.stem.parameters(),*params]
+        return params
+    def margins(self,x,y_pos,y_neg,detach_between=False,horizon=None):
+        if horizon is None and not self.resnet:
+            both=self.forward_chain(torch.cat([x,x],0),torch.cat([y_pos,y_neg],0),detach_between)
+            pos=[q[:len(x)] for q in both]; neg=[q[len(x):] for q in both]
+        else:
+            pos=self.forward_chain(x,y_pos,detach_between,horizon); neg=self.forward_chain(x,y_neg,detach_between,horizon)
         return [self.goodness(a)-self.goodness(b) for a,b in zip(pos,neg)],pos,neg
     def losses(self,x,y,neg,method="ranking_ffa",horizon=1,threshold=2.):
         if method not in ("ranking_ffa","threshold_ffa","aggregate_bp"): raise ValueError("unknown method")
         group=None if method=="aggregate_bp" else horizon
-        pos=self.scores(x,y,group); bad=self.scores(x,neg,group)
-        margins=[a-b for a,b in zip(pos,bad)]
+        margins,pos,bad=self.margins(x,y,neg,detach_between=(group==1),horizon=group)
         if method=="aggregate_bp": return pair_loss(torch.stack(margins).mean(0))
-        if method=="threshold_ffa": return sum(threshold_loss(a,b,threshold) for a,b in zip(pos,bad))
+        if method=="threshold_ffa": return sum(threshold_loss(self.goodness(a),self.goodness(b),threshold) for a,b in zip(pos,bad))
         return sum(pair_loss(m) for m in margins)
     @torch.no_grad()
     def candidate_scores(self,x,chunk_size=10):

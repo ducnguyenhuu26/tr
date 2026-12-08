@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader,Subset,TensorDataset
 from .cnn_v2 import RankingCNN
 from .datasets_v2 import stratified_split,TinyImageNetDataset,torchvision_cifar
-from .experiments import atomic_csv,atomic_save,config_hash,initialize_cuda_device
+from .experiments import atomic_csv,atomic_save,config_hash,initialize_cuda_device,scientific_config
 
 class SGRLocalHead(nn.Module):
     """Paper local classifier: one convolution, global pooling, linear logits."""
@@ -53,7 +53,7 @@ def run(config,out,device="cpu",resume=False,max_hours=None):
     opts=[torch.optim.SGD(p,lr=lr,momentum=momentum,weight_decay=weight_decay) for p in params]
     sched=[torch.optim.lr_scheduler.CosineAnnealingLR(o,T_max=int(cfg["epochs"])) for o in opts]
     resolved={**cfg,"run_id":run_id,"method":"sgr","experiment_config_id":config_hash(cfg),"method_provenance":"Yang et al., ICML 2024, Algorithm 1 / Eq. (5)-(6)","objective":"per-block CE + lambda * MSE(normalized neighboring input gradients)","sgr_lambda":lam,"optimizer":"per-block SGD(momentum=0.9, weight_decay=5e-4), cosine schedule","classes":classes,"train_examples":len(tr),"validation_examples":len(va),"official_test_evaluated":False,"parameter_count":sum(p.numel() for p in model.parameters())+sum(p.numel() for p in heads.parameters()),"decomposition":"not applicable: native local CE heads and reconciliation objective do not share paired-goodness direct-credit partition"}
-    (out/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); key=config_hash(resolved); cp=out/"checkpoint.pt"; rows=[]; start=0
+    resolved["experiment_config_id"]=config_hash(scientific_config(resolved)); (out/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); key=config_hash(scientific_config(resolved)); cp=out/"checkpoint.pt"; rows=[]; start=0
     if resume and cp.exists():
         state=torch.load(cp,map_location="cpu",weights_only=False)
         if state["config_hash"]!=key: raise ValueError("SGR checkpoint configuration mismatch")

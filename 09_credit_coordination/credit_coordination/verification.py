@@ -5,13 +5,15 @@ import numpy as np
 import torch
 from .balance import balance_from_gradients
 from .diagnostics import effective_rank,goodness_gram
-from .models import make_circle
+from .models import make_circle,make_constant_feature
 from .objectives import pair_loss,pair_residual
 
 DEPTHS=(2,4,8,16,32,64,128,256,512)
 
-def circle_case(L:int,device="cpu"):
-    blocks,zs=make_circle(L,device=device,dtype=torch.float64)
+def circle_case(L:int,device="cpu",construction="circle"):
+    if construction not in ("circle","constant"): raise ValueError("construction must be circle or constant")
+    maker=make_circle if construction=="circle" else make_constant_feature
+    blocks,zs=maker(L,device=device,dtype=torch.float64)
     yp=torch.tensor([1.,0.],dtype=torch.float64,device=device); yn=torch.tensor([0.,1.],dtype=torch.float64,device=device)
     # All quantities below are autograd-derived from actual branch computations.
     hp=[]; hn=[]; zp=zs[0]; zn=zs[0]
@@ -46,26 +48,34 @@ def circle_case(L:int,device="cpu"):
         gram_errors.append(q["eigenvalues"])
         H_eigs.append(q["eigenvalues"])
     elc=sum(r-1 for r in ranks)
-    return {"depth":L,"D":bal.D,"O":bal.O,"CUE":bal.CUE,"B":bal.B,"Q":bal.Q,"V":bal.V,"X":bal.X,"ELC":elc,"ELC_per_layer":elc/L,"H_eigenvalues":H_eigs[0],"max_H_error":max(abs(float(eigen)-(4/L**2)) for spectrum in H_eigs for eigen in spectrum),"balance_error_abs":bal.balance_error_abs,"expected_D":1/L,"expected_O":1/(L**2*math.sin(math.pi/(2*L))**2),"expected_CUE":L*math.sin(math.pi/(2*L))**2,"expected_ELC_per_layer":3/5}
+    if construction=="circle": expected_d=1/L; expected_o=1/(L**2*math.sin(math.pi/(2*L))**2); expected_cue=L*math.sin(math.pi/(2*L))**2
+    else: expected_d=(L+1)/L; expected_o=(L+1)/L; expected_cue=1.
+    return {"construction":construction,"depth":L,"D":bal.D,"O":bal.O,"CUE":bal.CUE,"B":bal.B,"Q":bal.Q,"V":bal.V,"X":bal.X,"ELC":elc,"ELC_per_layer":elc/L,"H_eigenvalues":H_eigs[0],"max_H_error":max(abs(float(eigen)-(4/L**2)) for spectrum in H_eigs for eigen in spectrum),"balance_error_abs":bal.balance_error_abs,"expected_D":expected_d,"expected_O":expected_o,"expected_CUE":expected_cue,"expected_ELC_per_layer":3/5}
 
 def run_v1(out:Path,device="cpu"):
-    out.mkdir(parents=True,exist_ok=True); rows=[circle_case(L,device) for L in DEPTHS]
+    out.mkdir(parents=True,exist_ok=True); rows=[circle_case(L,device,construction) for construction in ("constant","circle") for L in DEPTHS]
     checks=[]
     for r in rows:
         for key in ("D","O","CUE","ELC_per_layer"):
             expected=r["expected_"+key] if key!="ELC_per_layer" else r["expected_ELC_per_layer"]
             err=abs(r[key]-expected); checks.append(err)
             if not math.isclose(r[key],expected,rel_tol=1e-8,abs_tol=1e-10): raise AssertionError(f"V1 depth {r['depth']} {key}: {r[key]} != {expected}")
-        if abs(r["B"])>1e-10 or abs(r["V"])>1e-10 or abs(r["X"])>1e-10 or not math.isclose(r["Q"],r["D"],rel_tol=1e-8,abs_tol=1e-10): raise AssertionError(f"V1 balance failed at L={r['depth']}: {r}")
+        if not math.isclose(r["balance_error_abs"],0.,abs_tol=1e-10): raise AssertionError(f"V1 balance closure failed at L={r['depth']}: {r}")
+        if r["construction"]=="circle" and (abs(r["B"])>1e-10 or abs(r["V"])>1e-10 or abs(r["X"])>1e-10 or not math.isclose(r["Q"],r["D"],rel_tol=1e-8,abs_tol=1e-10)): raise AssertionError(f"V1 rotating construction balance failed at L={r['depth']}: {r}")
         if r["max_H_error"]>1e-10: raise AssertionError(f"V1 H Gram failed at L={r['depth']}: {r['max_H_error']}")
     with (out/"circle.csv").open("w",newline="") as f:
         w=csv.DictWriter(f,fieldnames=[k for k in rows[0] if k!="H_eigenvalues"]); w.writeheader(); w.writerows([{k:v for k,v in r.items() if k!="H_eigenvalues"} for r in rows])
     (out/"circle.json").write_text(json.dumps(rows,indent=2))
     try:
         import matplotlib.pyplot as plt
-        fig,ax=plt.subplots(); ax.loglog([r["depth"] for r in rows],[r["CUE"] for r in rows],"o-",label="autograd construction"); ax.loglog([r["depth"] for r in rows],[1.0/r["depth"]*math.pi**2/4 for r in rows],"--",label=r"$\pi^2/(4L)$"); ax.set(xlabel="Depth L",ylabel="CUE",title="Fixed-width circle construction"); ax.legend(); fig.savefig(out/"circle_cue.pdf"); fig.savefig(out/"circle_cue.svg"); fig.savefig(out/"circle_cue.png",dpi=180); plt.close(fig)
+        fig,ax=plt.subplots()
+        for construction,marker in (("constant","s"),("circle","o")):
+            rr=[r for r in rows if r["construction"]==construction]; ax.loglog([r["depth"] for r in rr],[r["CUE"] for r in rr],marker+"-",label=f"{construction}: autograd")
+        ax.loglog([r["depth"] for r in rows if r["construction"]=="constant"],[1.]*len(DEPTHS),"--",label="constant analytic")
+        ax.loglog([r["depth"] for r in rows if r["construction"]=="circle"],[r["depth"]*math.sin(math.pi/(2*r["depth"]))**2 for r in rows if r["construction"]=="circle"],":",label="circle analytic")
+        ax.set(xlabel="Depth L",ylabel="CUE",title="Matched E1 controls (ELC and goodness Gram)"); ax.legend(); fig.savefig(out/"circle_cue.pdf"); fig.savefig(out/"circle_cue.svg"); fig.savefig(out/"circle_cue.png",dpi=180); plt.close(fig)
     except ImportError: pass
-    return {"status":"PASS","cases":len(rows),"max_expected_error":max(checks),"result":str(out)}
+    return {"status":"PASS","cases":len(rows),"constructions":["constant","circle"],"matched_ELC":"3L/5","matched_normalized_goodness_Gram":"4I","max_expected_error":max(checks),"result":str(out)}
 
 def v2_smoke(device="cpu"):
     # Independent suffix VJP check on a nonlinear ordered chain, including unused/zero gradients.

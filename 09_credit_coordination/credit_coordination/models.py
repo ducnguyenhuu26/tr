@@ -66,3 +66,12 @@ def make_circle(depth:int,device="cpu",dtype=torch.float64):
         blocks.append(CircleBlock(W)); zs.append(z)
     return blocks,zs
 
+def make_constant_feature(depth:int,device="cpu",dtype=torch.float64):
+    """Coherent E1 control matched to circle depth, ELC and goodness Gram."""
+    if depth<2: raise ValueError("constant-feature depth must be at least 2")
+    v=torch.tensor([1.,0.],device=device,dtype=dtype); blocks=[]; zs=[v.clone()]
+    for _ in range(1,depth+1):
+        W=depth*(v-zs[-1]).unsqueeze(1).expand(2,2).clone()
+        blocks.append(CircleBlock(W)); zs.append(v.clone())
+    return blocks,zs
+

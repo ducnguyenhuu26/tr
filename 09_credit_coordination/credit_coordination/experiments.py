@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse,csv,hashlib,json,os,platform,random,time,traceback,subprocess,sys,threading
+import argparse,csv,hashlib,json,os,platform,random,time,traceback,subprocess,sys,threading,signal
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
@@ -39,11 +39,20 @@ def load_config(p):
     if set(c["methods"])&native and c["dataset"]!="cifar10": raise ValueError("audited pinned native baselines currently support CIFAR-10 only")
     return c
 def config_hash(obj): return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()[:16]
+_EXECUTION_CONFIG_KEYS={"device","devices","data_root","out","output_dir","workers","worker_count","baseline_source_root","deeperforward_source_root","deeperforward_devices","max_hours","run_id","execution_id","experiment_config_id"}
+def scientific_config(config):
+    """Canonical behavior-only configuration; paths/devices never poison resume identity."""
+    def clean(value):
+        if isinstance(value,dict): return {k:clean(v) for k,v in value.items() if k not in _EXECUTION_CONFIG_KEYS}
+        if isinstance(value,list): return [clean(v) for v in value]
+        if isinstance(value,tuple): return [clean(v) for v in value]
+        return value
+    return clean(config)
 def behavior_config(config):
-    return {k:v for k,v in config.items() if k not in {"methods","depths","seeds"}}
+    return {k:v for k,v in scientific_config(config).items() if k not in {"methods","depths","seeds"}}
 def run_id(c,upstream="unknown",config=None):
     job={k:v for k,v in c.items() if k!="run_id"}
-    return config_hash({"upstream_commit":upstream,"job":job,"experiment_config":behavior_config(config or {})})
+    return config_hash({"upstream_commit":upstream,"job":scientific_config(job),"experiment_config":behavior_config(config or {})})
 def make_jobs(c):
     scalings=c.get("lr_scalings",["fixed"])
     if any(v not in ("fixed","depth_scaled") for v in scalings): raise ValueError("lr_scalings accepts fixed and depth_scaled")
@@ -101,7 +110,7 @@ def initialize_cuda_device(device):
     torch.cuda.reset_peak_memory_stats(index)
     return torch.device("cuda",index)
 def atomic_save(payload,path):
-    path=Path(path); tmp=path.with_suffix(path.suffix+".tmp"); torch.save(payload,tmp); os.replace(tmp,path)
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True); tmp=path.with_suffix(path.suffix+".tmp"); torch.save(payload,tmp); os.replace(tmp,path)
 
 def atomic_csv(path,rows,key_fields):
     if not rows: return
@@ -253,10 +262,10 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
     if job["method"]!="threshold_ffa": threshold=float(cfg.get("threshold",threshold))
     lr=float(job["base_lr"])*(job["depth"] if job["lr_scaling"]=="depth_scaled" else 1.0)
     exp_cfg=behavior_config(cfg)
-    exp_id=config_hash({"experiment_config":exp_cfg,"job":{k:v for k,v in job.items() if k not in {"run_id","seed"}}})
+    exp_id=config_hash({"experiment_config":exp_cfg,"job":scientific_config({k:v for k,v in job.items() if k not in {"run_id","seed"}})})
     resolved={**job,"lr":lr,"base_lr":float(job["base_lr"]),"calibrated_threshold":threshold,"goodness_calibration":calibration,"norm_placement":model.norm_placement,"label_embedding_norm_target":model.label_embedding_norm,"initial_goodness_target":float(cfg.get("initial_goodness_target",job["width"])),"experiment_config":cfg,"experiment_config_id":exp_id,"calibration_sample_ids":calibration_ids,"calibration_labels":cy.detach().cpu().tolist(),"data_root":str(data_root) if data_root else None,"device":str(device),"schema_version":3,"block_definition":"each residual Linear weight; fixed stem and label embedding excluded","diagnostic_mode":"eval","diagnostic_split":"fixed class-stratified validation batch","diagnostic_sample_ids":diag_ids,"diagnostic_negative_labels":dneg.detach().cpu().tolist(),"official_test_evaluation":"disabled for smoke, pilot and tuning","transport_assumptions":"fixed-width residual chain; primary GELU(LayerNorm(Wx)); positive stabilizer"}
     (rd/"config_resolved.json").write_text(json.dumps(resolved,indent=2)); (rd/"diagnostic_samples.json").write_text(json.dumps({"sample_ids":diag_ids,"positive_labels":dy.detach().cpu().tolist(),"negative_labels":dneg.detach().cpu().tolist(),"classes_covered":sorted(set(dy.detach().cpu().tolist()))},indent=2)); (rd/"calibration_samples.json").write_text(json.dumps({"sample_ids":calibration_ids,"labels":cy.detach().cpu().tolist(),"split":"training"},indent=2)); (rd/"environment.json").write_text(json.dumps(environment(),indent=2))
-    optim=torch.optim.SGD(model.blocks.parameters(),lr=lr); start=1; step=0; ckpt=rd/"checkpoint.pt"; cfg_hash=config_hash(resolved)
+    optim=torch.optim.SGD(model.blocks.parameters(),lr=lr); start=1; step=0; ckpt=rd/"checkpoint.pt"; cfg_hash=config_hash(scientific_config(resolved))
     train_rows=[]; credit_rows=[]; layer_rows=[]; step_rows=[]; intervention_rows=[]
     for name,target in (("training.csv","training"),("credit.csv","credit"),("layer.csv","layer"),("steps.csv","steps"),("interventions.csv","interventions")):
         existing=rd/name
@@ -300,7 +309,10 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
                     intervention_rows=[r for r in intervention_rows if not (r.get("run_id")==rid and int(r["epoch"])==epoch)]+[{"run_id":rid,"epoch":epoch,"seed":job["seed"],"method":job["method"],"paired_state_id":f"{rid}:{epoch}",**v} for v in weighted]
             # Metrics reach disk atomically before the checkpoint advances its epoch.
             atomic_csv(rd/"training.csv",train_rows,("run_id","epoch")); atomic_csv(rd/"credit.csv",credit_rows,("run_id","epoch")); atomic_csv(rd/"layer.csv",layer_rows,("run_id","epoch","layer_id")); atomic_csv(rd/"steps.csv",step_rows,("run_id","epoch","direction","alpha")); atomic_csv(rd/"interventions.csv",intervention_rows,("run_id","epoch","treatment"))
-            atomic_save({"model":model.state_dict(),"optimizer":optim.state_dict(),"epoch":epoch,"step":step,"rng":rng_state(gen,diagnostic_generator),"config_hash":cfg_hash,"resolved_config":resolved},ckpt)
+            payload={"model":model.state_dict(),"optimizer":optim.state_dict(),"epoch":epoch,"step":step,"rows":train_rows,"rng":rng_state(gen,diagnostic_generator),"config_hash":cfg_hash,"resolved_config":resolved}
+            atomic_save(payload,ckpt)
+            retained=set(int(v) for v in cfg.get("retain_checkpoint_epochs",[0,1,5,10,20,50,100,200,job["epochs"]]))
+            if epoch in retained: atomic_save(payload,rd/"checkpoints"/f"epoch_{epoch:04d}.pt")
         if not (resume and ckpt.exists()):
             record_epoch(0,None)
         for epoch in range(start,job["epochs"]+1):
@@ -329,8 +341,16 @@ def execute_job(job,base_config,data_root,out,device,max_hours=None,resume=False
     st={"run_id":rid,"status":status,"error":err,"runtime_sec":time.monotonic()-start_time,"step":step,"completed_epochs":max((int(r["epoch"]) for r in train_rows),default=-1),"checkpoint":str(ckpt) if ckpt.exists() else None,"peak_cuda_bytes":torch.cuda.max_memory_allocated(device) if device.type=="cuda" else None,"official_test_evaluated":False}; (rd/"status.json").write_text(json.dumps(st,indent=2)); return st
 
 def schedule_jobs(jobs,base_config,data_root,out,devices,max_hours=None,resume=False):
-    """Dynamic device workers with atomic per-run ownership and status files."""
+    """Threaded dispatcher, isolated subprocess training, atomic ownership/status."""
     out=Path(out); out.mkdir(parents=True,exist_ok=True); next_job=0; lock=threading.Lock(); began=time.monotonic()
+    def live_lease(lease):
+        try:
+            info=json.loads(lease.read_text()); pid=int(info["pid"])
+            os.kill(pid,0)
+            return True
+        except (OSError,ValueError,KeyError,json.JSONDecodeError): return False
+    def atomic_json(path,payload):
+        tmp=path.with_suffix(path.suffix+".tmp"); tmp.write_text(json.dumps(payload,indent=2),encoding="utf-8"); os.replace(tmp,path)
     def worker(device):
         nonlocal next_job
         completed=[]
@@ -342,16 +362,43 @@ def schedule_jobs(jobs,base_config,data_root,out,devices,max_hours=None,resume=F
             if remaining is not None and remaining<2/60:
                 completed.append({"run_id":job["run_id"],"status":"pending_budget","error":"less than two minutes remain for safe checkpoint cleanup","runtime_sec":0.,"peak_cuda_bytes":None}); continue
             rd=out/"runs"/job["run_id"]; rd.mkdir(parents=True,exist_ok=True); lease=rd/"worker.lock"
+            previous=rd/"status.json"
+            if resume and previous.exists():
+                try:
+                    old=json.loads(previous.read_text())
+                    old_checkpoint=old.get("checkpoint")
+                    if old.get("status")=="ok" and old_checkpoint and Path(old_checkpoint).exists():
+                        completed.append(old); continue
+                except (OSError,json.JSONDecodeError): pass
             try:
                 with lease.open("x",encoding="utf-8") as f: f.write(json.dumps({"pid":os.getpid(),"device":str(device),"started":time.time()}))
             except FileExistsError:
-                completed.append({"run_id":job["run_id"],"status":"already_owned","error":"run is held by another worker","runtime_sec":0.,"peak_cuda_bytes":None}); continue
-            temp=rd/"status.json.tmp"; temp.write_text(json.dumps({"run_id":job["run_id"],"status":"running","device":str(device)},indent=2)); os.replace(temp,rd/"status.json")
-            try: status=execute_job(job,base_config,data_root,out,device,remaining,resume)
+                if live_lease(lease):
+                    completed.append({"run_id":job["run_id"],"status":"already_owned","error":"run is held by a live worker","runtime_sec":0.,"peak_cuda_bytes":None}); continue
+                stale=lease.with_suffix(f".stale.{int(time.time()*1000)}")
+                try: os.replace(lease,stale); stale.unlink()
+                except OSError:
+                    completed.append({"run_id":job["run_id"],"status":"already_owned","error":"stale lease is concurrently being recovered","runtime_sec":0.,"peak_cuda_bytes":None}); continue
+                try:
+                    with lease.open("x",encoding="utf-8") as f: f.write(json.dumps({"pid":os.getpid(),"device":str(device),"started":time.time()}))
+                except FileExistsError:
+                    completed.append({"run_id":job["run_id"],"status":"already_owned","error":"run was claimed during stale lease recovery","runtime_sec":0.,"peak_cuda_bytes":None}); continue
+            atomic_json(previous,{"run_id":job["run_id"],"status":"running","device":str(device),"started":time.time()})
+            payload={"job":job,"config":base_config,"data_root":data_root,"out":str(out),"device":str(device),"max_hours":remaining,"resume":bool(resume)}
+            request=rd/"worker_request.json"; atomic_json(request,payload)
+            began_job=time.monotonic()
+            try:
+                with (rd/"worker.log").open("w",encoding="utf-8") as log:
+                    child=subprocess.Popen([sys.executable,"-m","credit_coordination.worker",str(request)],cwd=Path(__file__).resolve().parents[1],stdout=log,stderr=subprocess.STDOUT)
+                    atomic_json(lease,{"pid":child.pid,"device":str(device),"started":time.time(),"run_id":job["run_id"]})
+                    return_code=child.wait()
+                if return_code!=0: raise subprocess.CalledProcessError(return_code,child.args)
+                status=json.loads(previous.read_text(encoding="utf-8"))
+                status["runtime_sec"]=float(status.get("runtime_sec",time.monotonic()-began_job))
             except Exception as exc:
                 status={"run_id":job["run_id"],"status":"failed","error":f"{type(exc).__name__}: {exc}","runtime_sec":0.,"peak_cuda_bytes":None}
                 (rd/"traceback.txt").write_text(traceback.format_exc(),encoding="utf-8")
-            temp=rd/"status.json.tmp"; temp.write_text(json.dumps(status,indent=2)); os.replace(temp,rd/"status.json")
+            atomic_json(previous,status)
             try: lease.unlink()
             except OSError: pass
             completed.append(status)

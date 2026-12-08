@@ -114,27 +114,30 @@ def run_upstream_smoke(root, baseline, device="cpu"):
     """
     import torch
     from torch.utils.data import TensorDataset,DataLoader
-    names={"bp":"bp","vanilla_ffa":"strict_local_ffa","symba":"symba","layer_collab":"layer_collab","lpredsim":"nokland_lpredsim"}
+    names={"bp":"bp","ce_bp":"bp","vanilla_ffa":"strict_local_ffa","vanilla_ffa_native":"strict_local_ffa","symba":"symba","layer_collab":"layer_collab","lpredsim":"nokland_lpredsim"}
     if baseline not in names: raise ValueError(f"unsupported upstream baseline {baseline}")
     root=checked_checkout(root,UPSTREAM_COMMIT); torch.set_num_threads(1)
     sys.path.insert(0,str(root/"03_cifar10_unified_benchmark"))
     module=importlib.import_module("algos."+names[baseline])
     rng=torch.Generator().manual_seed(103)
-    images=torch.randn(2,3,16,16,generator=rng); labels=torch.tensor([0,1])
-    loader=DataLoader(TensorDataset(images,labels),batch_size=2,shuffle=False)
-    module.get_cifar10_loaders=lambda *args,**kwargs:(loader,loader)
+    train_images=torch.randn(4,3,16,16,generator=rng); train_labels=torch.tensor([0,1,2,3])
+    val_images=torch.randn(2,3,16,16,generator=rng); val_labels=torch.tensor([4,5])
+    train_loader=DataLoader(TensorDataset(train_images,train_labels),batch_size=2,shuffle=False)
+    val_loader=DataLoader(TensorDataset(val_images,val_labels),batch_size=2,shuffle=False)
+    module.get_cifar10_loaders=lambda *args,**kwargs:(train_loader,val_loader)
     cfg={"arch":"cnn3","lr":.001,"batch_size":2,"epochs":1,"device":device,"seed":0}
     from torch import nn
-    captured={}
+    captured={}; captured_objects={}
     def capture(frame,event,arg):
         if event!="return" or frame.f_code.co_name!="train" or frame.f_globals.get("__name__")!=module.__name__: return
         for name,value in frame.f_locals.items():
             if isinstance(value,nn.Module):
                 captured[name]=value
+                captured_objects[name]=value
                 for attr in ("optimizers","schedulers"):
                     child=getattr(value,attr,None)
                     if isinstance(child,(list,tuple)) and child: captured[f"{name}.{attr}"]=child
-            elif isinstance(value,(list,tuple)) and value and all(isinstance(v,nn.Module) for v in value): captured[name]=value
+            elif isinstance(value,(list,tuple)) and value and all(isinstance(v,nn.Module) for v in value): captured[name]=value; captured_objects[name]=value
             elif isinstance(value,torch.optim.Optimizer): captured[name]=value
             elif isinstance(value,(list,tuple)) and value and all(isinstance(v,torch.optim.Optimizer) for v in value): captured[name]=value
     previous=sys.getprofile(); sys.setprofile(capture)
@@ -143,10 +146,56 @@ def run_upstream_smoke(root, baseline, device="cpu"):
     if result.status!="ok": raise RuntimeError(f"upstream baseline failed: {result.status}")
     states={name:([obj.state_dict() for obj in value] if isinstance(value,(list,tuple)) else value.state_dict()) for name,value in captured.items()}
     if not states: raise RuntimeError("failed to capture upstream model/optimizer state for smoke checkpoint")
+    from .experiments import config_hash
+    artifact={"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"config":cfg,"config_hash":config_hash({"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"cfg":cfg}),"module_state":states,"model_objects":captured_objects}
     with tempfile.TemporaryDirectory() as td:
-        path=Path(td)/"checkpoint.pt"; torch.save(states,path); reloaded=torch.load(path,map_location="cpu",weights_only=False)
-        if sorted(states)!=sorted(reloaded): raise RuntimeError("upstream smoke checkpoint reload lost state entries")
-    return {"baseline":baseline,"reference_commit":UPSTREAM_COMMIT,"status":"ok","device":device,"fixture":"synthetic train and validation only","epochs":1,"checkpoint_roundtrip":"ok","captured_state_keys":sorted(captured)}
+        path=Path(td)/"checkpoint.pt"; torch.save(artifact,path); reloaded=torch.load(path,map_location="cpu",weights_only=False)
+        if sorted(states)!=sorted(reloaded["module_state"]): raise RuntimeError("upstream smoke checkpoint reload lost state entries")
+        metrics=evaluate_native_objects(reloaded["model_objects"],baseline,module,val_loader,torch.device(device))
+        if not 0<=metrics["accuracy"]<=1 or metrics["examples"]!=2: raise RuntimeError("native synthetic final-evaluation failed")
+    return {"baseline":baseline,"reference_commit":UPSTREAM_COMMIT,"status":"ok","device":device,"fixture":"disjoint synthetic train/validation only","epochs":1,"checkpoint_roundtrip":"ok","final_evaluation_status":"ok","final_accuracy":metrics["accuracy"],"captured_state_keys":sorted(captured)}
+
+def evaluate_native_objects(objects,baseline,module,loader,device):
+    """Call the pinned method's own predictor/evaluator on held-out batches."""
+    import torch
+    for obj in objects.values():
+        if isinstance(obj,(list,tuple)):
+            for model in obj:
+                if hasattr(model,"to"): model.to(device)
+        elif hasattr(obj,"to"): obj.to(device)
+    if baseline in ("bp","ce_bp"):
+        model=objects.get("model")
+        if model is None: raise RuntimeError("native BP checkpoint lacks its classifier module")
+        model.to(device).eval(); correct=seen=0
+        with torch.inference_mode():
+            for x,y in loader: x=x.to(device); y=y.to(device); correct+=int((model(x).argmax(1)==y).sum()); seen+=len(y)
+    elif baseline in ("vanilla_ffa","vanilla_ffa_native"):
+        model=objects.get("model")
+        if model is None: raise RuntimeError("native Vanilla FFA checkpoint lacks StrictLocalFFAModel")
+        from algos import strict_local_ffa
+        correct=strict_local_ffa.evaluate(model,loader,device); seen=len(loader.dataset)
+    elif baseline=="symba":
+        model=objects.get("model")
+        if model is None: raise RuntimeError("native SymBa checkpoint lacks StrictLocalFFAModel")
+        from algos import strict_local_ffa
+        correct=strict_local_ffa.evaluate(model,loader,device); seen=len(loader.dataset)
+    elif baseline=="layer_collab":
+        model=objects.get("model")
+        if model is None: raise RuntimeError("native Layer Collaboration checkpoint lacks model")
+        correct=module._lc_eval(model,loader,device); seen=len(loader.dataset)
+    elif baseline=="lpredsim":
+        blocks,heads=objects.get("blocks"),objects.get("heads")
+        if not blocks or not heads: raise RuntimeError("native LPredSim checkpoint lacks block/head lists")
+        for m in [*blocks,*heads]: m.to(device).eval()
+        correct=seen=0
+        with torch.inference_mode():
+            for x,y in loader:
+                h=x.to(device); y=y.to(device)
+                for block in blocks: h=block(h)
+                correct+=int((heads[-1](h).argmax(1)==y).sum()); seen+=len(y)
+    else: raise ValueError(f"no native evaluator for {baseline}")
+    accuracy=float(correct) if isinstance(correct,float) and baseline in ("vanilla_ffa","vanilla_ffa_native","symba","layer_collab") else (float(correct/seen) if seen else None)
+    return {"accuracy":accuracy,"correct":int(round(accuracy*seen)) if accuracy is not None else 0,"examples":int(seen)}
 
 def run_upstream_training(root,baseline,data_root,out,device="cuda",epochs=200,batch_size=128,seed=0,arch="cnn3",validation_fraction=.1):
     """Run the pinned native trainer on CIFAR-10 train/validation only.
@@ -176,16 +225,17 @@ def run_upstream_training(root,baseline,data_root,out,device="cuda",epochs=200,b
     val_loader=DataLoader(Subset(full,val_ids),batch_size=batch_size,shuffle=False,num_workers=0,pin_memory=str(device).startswith("cuda"))
     module.get_cifar10_loaders=lambda *args,**kwargs:(train_loader,val_loader)
     cfg={"arch":arch,"lr":.001,"batch_size":batch_size,"epochs":int(epochs),"device":device,"seed":int(seed)}
-    captured={}
+    captured={}; captured_objects={}
     def capture(frame,event,arg):
         if event!="return" or frame.f_code.co_name!="train" or frame.f_globals.get("__name__")!=module.__name__: return
         for name,value in frame.f_locals.items():
             if isinstance(value,nn.Module):
                 captured[name]=value.state_dict()
+                captured_objects[name]=value
                 for attr in ("optimizers","schedulers"):
                     child=getattr(value,attr,None)
                     if isinstance(child,(list,tuple)) and child: captured[f"{name}.{attr}"]=[obj.state_dict() for obj in child]
-            elif isinstance(value,(list,tuple)) and value and all(isinstance(v,nn.Module) for v in value): captured[name]=[v.state_dict() for v in value]
+            elif isinstance(value,(list,tuple)) and value and all(isinstance(v,nn.Module) for v in value): captured[name]=[v.state_dict() for v in value]; captured_objects[name]=value
             elif isinstance(value,torch.optim.Optimizer): captured[name]=value.state_dict()
             elif isinstance(value,(list,tuple)) and value and all(isinstance(v,torch.optim.Optimizer) for v in value): captured[name]=[v.state_dict() for v in value]
     started=time.monotonic(); old_prof=sys.getprofile(); sys.setprofile(capture)
@@ -193,16 +243,18 @@ def run_upstream_training(root,baseline,data_root,out,device="cuda",epochs=200,b
     finally: sys.setprofile(old_prof)
     if getattr(result,"status",None)!="ok": raise RuntimeError(f"native baseline returned status={getattr(result,'status',None)}")
     if not captured: raise RuntimeError("could not capture native model/optimizer state from pinned trainer")
-    artifact={"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"config":cfg,"split":{"train_examples":len(train_ids),"validation_examples":len(val_ids),"validation_fraction":validation_fraction,"seed":seed},"module_state":captured,"torch_rng":torch.get_rng_state(),"cuda_rng":torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,"numpy_rng":np.random.get_state(),"python_rng":random.getstate()}
+    from .experiments import config_hash
+    native_identity={"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"cfg":cfg,"split_seed":seed,"validation_fraction":validation_fraction}
+    artifact={"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"config":cfg,"split":{"train_examples":len(train_ids),"validation_examples":len(val_ids),"validation_fraction":validation_fraction,"seed":seed},"config_hash":config_hash(native_identity),"module_state":captured,"model_objects":captured_objects,"torch_rng":torch.get_rng_state(),"cuda_rng":torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,"numpy_rng":np.random.get_state(),"python_rng":random.getstate()}
     tmp=out/"native_checkpoint.pt.tmp"; torch.save(artifact,tmp); __import__("os").replace(tmp,out/"native_checkpoint.pt")
     run_id=out.name
-    from .experiments import atomic_csv,config_hash
+    from .experiments import atomic_csv
     resolved={"run_id":run_id,"experiment_config_id":config_hash({"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"cfg":cfg,"split_seed":seed,"validation_fraction":validation_fraction}),"protocol":"native_baseline","dataset":"cifar10","method":baseline,"architecture":arch,"arch":arch,"seed":seed,"epochs":epochs,"batch_size":batch_size,"lr":cfg["lr"],"optimizer":result.hyperparams.get("optimizer"),"source_commit":UPSTREAM_COMMIT,"train_examples":len(train_ids),"validation_examples":len(val_ids),"official_test_evaluated":False,"n_params":result.n_params,"hyperparameters":result.hyperparams}
     (out/"config_resolved.json").write_text(json.dumps(resolved,indent=2))
     metric_rows=[{"run_id":run_id,"epoch":i+1,"train_loss":result.train_loss_curve[i] if i<len(result.train_loss_curve) else None,"val_acc":result.test_acc_curve[i] if i<len(result.test_acc_curve) else None,"val_accuracy":result.test_acc_curve[i] if i<len(result.test_acc_curve) else None,"val_loss":None,"official_test_evaluated":False} for i in range(int(epochs))]
     atomic_csv(out/"training.csv",metric_rows,("run_id","epoch"))
     payload={"baseline":baseline,"source_commit":UPSTREAM_COMMIT,"status":"ok","device":str(device),"arch":arch,"epochs":epochs,"batch_size":batch_size,"seed":seed,"runtime_sec":time.monotonic()-started,"train_examples":len(train_ids),"validation_examples":len(val_ids),"official_test_evaluated":False,"validation_accuracy_final":result.test_acc_final,"validation_accuracy_best":result.test_acc_best,"validation_accuracy_curve":result.test_acc_curve,"train_loss_curve":result.train_loss_curve,"parameters":result.n_params,"hyperparams":result.hyperparams,"checkpoint":"native_checkpoint.pt","captured_state_keys":sorted(captured)}
-    (out/"native_result.json").write_text(json.dumps(payload,indent=2)); return payload
+    (out/"native_result.json").write_text(json.dumps(payload,indent=2)); (out/"status.json").write_text(json.dumps({"run_id":run_id,"status":"ok","completed_epochs":int(epochs),"checkpoint":str(out/"native_checkpoint.pt"),"official_test_evaluated":False},indent=2)); return payload
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument("--baseline",choices=["deeperforward","bp","vanilla_ffa","symba","layer_collab","lpredsim","ce_bp","vanilla_ffa_native"],required=True); p.add_argument("--source-root",required=True); p.add_argument("--device",default="cpu"); p.add_argument("--devices"); p.add_argument("--data-root"); p.add_argument("--out"); p.add_argument("--epochs",type=int,default=1); p.add_argument("--batch-size",type=int,default=2); p.add_argument("--seed",type=int,default=0); p.add_argument("--arch",default="cnn3"); p.add_argument("--max-hours",type=float); p.add_argument("--resume",action="store_true"); a=p.parse_args()
