@@ -116,10 +116,25 @@ def config_hash(obj):
     ).hexdigest()[:16]
 
 
+def checkpoint_config_hash(obj):
+    """Canonical scientific identity for a first-party checkpoint."""
+    return config_hash(scientific_config(obj))
+
+
 _EXECUTION_CONFIG_KEYS = {
-    "device", "devices", "data_root", "out", "output_dir", "workers",
-    "worker_count", "baseline_source_root", "deeperforward_source_root",
-    "deeperforward_devices", "max_hours", "run_id", "execution_id",
+    "device",
+    "devices",
+    "data_root",
+    "out",
+    "output_dir",
+    "workers",
+    "worker_count",
+    "baseline_source_root",
+    "deeperforward_source_root",
+    "deeperforward_devices",
+    "max_hours",
+    "run_id",
+    "execution_id",
     "experiment_config_id",
 }
 
@@ -572,6 +587,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
             "step": result["completed_epochs"],
             "completed_epochs": result["completed_epochs"],
             "checkpoint": str(rd / "checkpoint.pt"),
+            "config_hash": result.get("config_hash"),
             "peak_cuda_bytes": result.get("peak_cuda_bytes"),
             "parameters": result.get("parameter_count"),
             "architecture": result.get("architecture"),
@@ -698,6 +714,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
             "step": result.get("completed_epochs"),
             "completed_epochs": result.get("completed_epochs"),
             "checkpoint": str(rd / "checkpoint.pt"),
+            "config_hash": result.get("config_hash"),
             "peak_cuda_bytes": result.get("peak_cuda_bytes"),
             "parameters": result.get("parameters"),
             "architecture": result.get("architecture"),
@@ -881,7 +898,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     start = 1
     step = 0
     ckpt = rd / "checkpoint.pt"
-    cfg_hash = config_hash(resolved)
+    cfg_hash = checkpoint_config_hash(resolved)
     train_rows = []
     credit_rows = []
     layer_rows = []
@@ -1270,6 +1287,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                     "rows": train_rows,
                     "rng": rng_state(gen, diagnostic_generator),
                     "config_hash": cfg_hash,
+                    "checkpoint_hash_version": 2,
                     "resolved_config": resolved,
                 },
                 ckpt,
@@ -1346,6 +1364,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         "step": step,
         "completed_epochs": max((int(r["epoch"]) for r in train_rows), default=-1),
         "checkpoint": str(ckpt) if ckpt.exists() else None,
+        "config_hash": cfg_hash,
         "peak_cuda_bytes": (
             torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
         ),
@@ -1363,6 +1382,7 @@ def schedule_jobs(
     out.mkdir(parents=True, exist_ok=True)
     next_job = 0
     lock = threading.Lock()
+    archive_lock = threading.Lock()
     began = time.monotonic()
 
     def completed_run_status(job, run_directory):
@@ -1431,14 +1451,24 @@ def schedule_jobs(
                 }
                 expected_hash = config_hash(identity)
             elif isinstance(state.get("config"), dict):
-                expected_hash = config_hash(state["config"])
+                expected_hash = checkpoint_config_hash(state["config"])
             elif isinstance(state.get("resolved_config"), dict):
-                expected_hash = config_hash(state["resolved_config"])
+                expected_hash = checkpoint_config_hash(state["resolved_config"])
             else:
                 return None
-            if checkpoint_hash != expected_hash:
+            legacy_hash = None
+            if int(state.get("checkpoint_hash_version", 1)) < 2:
+                source_config = state.get("config", state.get("resolved_config"))
+                if isinstance(source_config, dict):
+                    legacy_hash = config_hash(source_config)
+            if checkpoint_hash != expected_hash and checkpoint_hash != legacy_hash:
                 return None
-            if status.get("config_hash") not in (None, checkpoint_hash):
+            if status.get("config_hash") != checkpoint_hash and not (
+                int(state.get("checkpoint_hash_version", 1)) < 2
+                and status.get("config_hash") is None
+            ):
+                return None
+            if status.get("run_id") not in (None, job.get("run_id")):
                 return None
             saved_epoch = int(state.get("epoch", -1))
             expected_epoch = (
@@ -1587,11 +1617,11 @@ def schedule_jobs(
                     else {}
                 )
                 if return_code != 0 or status.get("status") not in {
-                    "ok", "pending_budget"
+                    "ok",
+                    "pending_budget",
                 }:
                     raise RuntimeError(
-                        status.get("error")
-                        or f"worker exited with code {return_code}"
+                        status.get("error") or f"worker exited with code {return_code}"
                     )
             except Exception as exc:
                 status = {
@@ -1601,7 +1631,9 @@ def schedule_jobs(
                     "runtime_sec": 0.0,
                     "peak_cuda_bytes": None,
                 }
-                (rd / "traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
+                (rd / "traceback.txt").write_text(
+                    traceback.format_exc(), encoding="utf-8"
+                )
             temp = rd / "status.json.tmp"
             temp.write_text(json.dumps(status, indent=2))
             os.replace(temp, rd / "status.json")
@@ -1610,13 +1642,19 @@ def schedule_jobs(
             except OSError:
                 pass
             export_root = os.environ.get("CREDIT_COORDINATION_EXPORT_DIR")
-            if export_root:
+            if export_root and status.get("status") in {"ok", "pending_budget"}:
                 try:
                     from .archive import export_results
 
-                    archive_path = export_results(out, export_root, out.name)
+                    with archive_lock:
+                        archive_path = export_results(
+                            rd,
+                            export_root,
+                            f"{out.name}-{job['run_id']}",
+                        )
                     status["archive_export"] = str(archive_path)
-                except OSError as exc:
+                    status["archive_persistence"] = "user_configured_destination"
+                except Exception as exc:
                     status["archive_export_error"] = f"{type(exc).__name__}: {exc}"
                 temp = rd / "status.json.tmp"
                 temp.write_text(json.dumps(status, indent=2))

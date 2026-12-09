@@ -10,7 +10,13 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Subset, TensorDataset
 from .cnn_v2 import RankingCNN
 from .datasets_v2 import stratified_split, TinyImageNetDataset, torchvision_cifar
-from .experiments import atomic_csv, atomic_save, config_hash, initialize_cuda_device
+from .experiments import (
+    atomic_csv,
+    atomic_save,
+    config_hash,
+    checkpoint_config_hash,
+    initialize_cuda_device,
+)
 
 
 class SGRLocalHead(nn.Module):
@@ -161,7 +167,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
         "decomposition": "not applicable: native local CE heads and reconciliation objective do not share paired-goodness direct-credit partition",
     }
     (out / "config_resolved.json").write_text(json.dumps(resolved, indent=2))
-    key = config_hash(resolved)
+    key = checkpoint_config_hash(resolved)
     cp = out / "checkpoint.pt"
     rows = []
     start = 0
@@ -292,6 +298,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
                 "schedulers": [s.state_dict() for s in sched],
                 "epoch": epoch + 1,
                 "config_hash": key,
+                "checkpoint_hash_version": 2,
                 "resolved_config": resolved,
                 "rows": rows,
                 "loader_rng": train_gen.get_state(),

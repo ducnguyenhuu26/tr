@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from pathlib import PurePosixPath
 
 
 def export_results(
@@ -45,3 +47,31 @@ def export_results(
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+
+
+def restore_results(archive: str | Path, destination: str | Path) -> Path:
+    """Safely restore one immutable run snapshot from a ZIP archive."""
+    archive_path = Path(archive).resolve()
+    destination_path = Path(destination).resolve()
+    if not archive_path.is_file():
+        raise FileNotFoundError(archive_path)
+    destination_path.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=destination_path))
+    try:
+        with zipfile.ZipFile(archive_path) as bundle:
+            for member in bundle.infolist():
+                relative = PurePosixPath(member.filename)
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError("archive contains an unsafe path")
+                target = (staging / Path(*relative.parts)).resolve()
+                if not target.is_relative_to(staging.resolve()):
+                    raise ValueError("archive member escapes its restore directory")
+            bundle.extractall(staging)
+        for item in staging.iterdir():
+            target = destination_path / item.name
+            if target.exists():
+                raise FileExistsError(f"restore target already exists: {target}")
+            shutil.move(str(item), target)
+        return destination_path
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)

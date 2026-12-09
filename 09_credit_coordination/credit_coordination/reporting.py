@@ -80,35 +80,43 @@ def report(input_dir, out_dir):
     run_values = {}
 
     def base_key(meta):
-        keys = (
-            "protocol",
-            "dataset",
-            "method",
-            "architecture",
-            "depth",
-            "width",
-            "width_multiplier",
-            "epochs",
-            "batch_size",
-            "lr",
-            "base_lr",
-            "threshold",
-            "threshold_policy",
-            "lr_scaling",
-            "horizon",
-            "spectral_rho",
-            "optimizer",
-            "initial_goodness_target",
-            "norm_placement",
-            "label_embedding_norm_target",
-            "threshold_calibration_policy",
+        # Keep the complete scientific configuration named. Per-seed calibrated
+        # values and diagnostic sample identifiers belong in run metadata, not
+        # in cross-seed condition identity.
+        excluded = {
+            "run_id",
+            "seed",
+            "calibrated_threshold",
+            "diagnostic_probe_bank",
+            "diagnostic_sample_ids",
+            "negative_labels",
+            "sample_ids",
+            "output_dir",
+            "out",
+            "resume",
+            "device",
+            "devices",
+            "workers",
+            "worker_id",
+            "max_hours",
+            "checkpoint_path",
+            "archive_path",
+        }
+        identity = {key: value for key, value in meta.items() if key not in excluded}
+        architecture = str(meta.get("architecture", ""))
+        identity.setdefault(
+            "architecture_family",
+            "cnn" if architecture.lower().startswith("cnn") else architecture,
         )
-        identity = {key: meta.get(key) for key in keys}
+        identity.setdefault(
+            "physical_block_count",
+            meta.get("physical_block_count", meta.get("depth")),
+        )
         encoded = json.dumps(
             identity, sort_keys=True, default=str, separators=(",", ":")
         )
         condition_id = hashlib.sha256(encoded.encode()).hexdigest()[:16]
-        return (condition_id, *(identity[key] for key in keys))
+        return (condition_id, encoded)
 
     def add_run_values(rows, metrics, condition_fn):
         for rid in {r.get("run_id") for r in rows}:
@@ -120,6 +128,48 @@ def report(input_dir, out_dir):
                 continue
             base = base_key(meta)
             for condition, subset in condition_fn(rr):
+                subset = [
+                    row
+                    for row in subset
+                    if row.get("row_type") not in {"aggregate", "seed_mean", "summary"}
+                    and row.get("aggregate") not in {True, "true", "True", 1, "1"}
+                ]
+                if not subset:
+                    continue
+                if rows is credit:
+                    dimensions = sorted(
+                        {
+                            (
+                                row.get("gradient_kind") or "unspecified",
+                                row.get("objective") or "unspecified",
+                            )
+                            for row in subset
+                        }
+                    )
+                    if dimensions != [("unspecified", "unspecified")]:
+                        for gradient_kind, objective in dimensions:
+                            typed = [
+                                row
+                                for row in subset
+                                if (
+                                    row.get("gradient_kind") or "unspecified",
+                                    row.get("objective") or "unspecified",
+                                )
+                                == (gradient_kind, objective)
+                            ]
+                            typed_condition = f"{condition}|gradient={gradient_kind}|objective={objective}"
+                            for metric in metrics:
+                                vals = [number(row.get(metric)) for row in typed]
+                                vals = [value for value in vals if value is not None]
+                                if vals:
+                                    run_values.setdefault(
+                                        (base, typed_condition, metric), {}
+                                    )[rid] = (
+                                        meta.get("seed"),
+                                        float(np.mean(vals)),
+                                        len(vals),
+                                    )
+                        continue
                 for metric in metrics:
                     vals = [number(r.get(metric)) for r in subset]
                     vals = [v for v in vals if v is not None]
@@ -178,7 +228,7 @@ def report(input_dir, out_dir):
             continue
         final = [max(rr, key=lambda r: int(r.get("epoch", -1)))]
         base = base_key(meta)
-        for metric in ("val_acc", "val_loss"):
+        for metric in ("val_acc", "candidate_cross_entropy", "validation_pair_loss"):
             value = number(final[0].get(metric))
             if value is not None:
                 run_values.setdefault((base, "final_validation", metric), {})[rid] = (
@@ -186,6 +236,17 @@ def report(input_dir, out_dir):
                     value,
                     1,
                 )
+        # Older schemas only have val_loss; retain it as explicitly ambiguous
+        # rather than silently calling it CE or paired loss.
+        if not any(
+            final[0].get(key) not in (None, "")
+            for key in ("candidate_cross_entropy", "validation_pair_loss")
+        ):
+            value = number(final[0].get("val_loss"))
+            if value is not None:
+                run_values.setdefault(
+                    (base, "final_validation", "val_loss_legacy_unspecified"), {}
+                )[rid] = (meta.get("seed"), value, 1)
     add_run_values(
         steps, ("actual_reduction", "predicted_reduction", "curvature"), step_conditions
     )
@@ -200,30 +261,8 @@ def report(input_dir, out_dir):
     seed_rows = []
     bootstrap_rng = np.random.default_rng(20261208)
     for (base, condition, metric), per_run in sorted(run_values.items(), key=str):
-        (
-            condition_id,
-            protocol,
-            dataset,
-            method,
-            architecture,
-            depth,
-            width,
-            width_multiplier,
-            epochs,
-            batch_size,
-            lr,
-            base_lr,
-            threshold,
-            threshold_policy,
-            scaling,
-            horizon,
-            spectral_rho,
-            optimizer,
-            initial_goodness_target,
-            norm_placement,
-            label_embedding_norm_target,
-            threshold_calibration_policy,
-        ) = base
+        condition_id, identity_json = base
+        identity = json.loads(identity_json)
         # Duplicate completed runs with the same seed are one statistical unit.
         by_seed = {}
         for seed, value, count in per_run.values():
@@ -250,27 +289,7 @@ def report(input_dir, out_dir):
         seed_rows.append(
             {
                 "condition_id": condition_id,
-                "protocol": protocol,
-                "dataset": dataset,
-                "method": method,
-                "architecture": architecture,
-                "depth": depth,
-                "width": width,
-                "width_multiplier": width_multiplier,
-                "epochs": epochs,
-                "batch_size": batch_size,
-                "lr": lr,
-                "base_lr": base_lr,
-                "threshold": threshold,
-                "threshold_policy": threshold_policy,
-                "lr_scaling": scaling,
-                "horizon": horizon,
-                "spectral_rho": spectral_rho,
-                "optimizer": optimizer,
-                "initial_goodness_target": initial_goodness_target,
-                "norm_placement": norm_placement,
-                "label_embedding_norm_target": label_embedding_norm_target,
-                "threshold_calibration_policy": threshold_calibration_policy,
+                **identity,
                 "condition": condition,
                 "metric": metric,
                 "n_seeds": n,
@@ -289,12 +308,23 @@ def report(input_dir, out_dir):
             w = csv.DictWriter(f, fieldnames=list(seed_rows[0]))
             w.writeheader()
             w.writerows(seed_rows)
-    contrast_axes = {"depth": 5, "horizon": 15, "spectral_rho": 16}
+    contrast_axes = ("depth", "horizon", "spectral_rho")
     paired = {}
     for (base, condition, metric), per_run in run_values.items():
-        for axis, index in contrast_axes.items():
-            axis_value = base[index]
-            family = base[1:index] + base[index + 1 :]
+        condition_id, identity_json = base
+        identity = json.loads(identity_json)
+        for axis in contrast_axes:
+            if axis not in identity:
+                continue
+            axis_value = identity[axis]
+            family_identity = dict(identity)
+            family_identity.pop(axis, None)
+            if axis == "depth":
+                # Compare CNN depths inside a single declared CNN recipe family.
+                if identity.get("architecture_family") == "cnn":
+                    family_identity.pop("architecture", None)
+                    family_identity.pop("physical_block_count", None)
+            family = json.dumps(family_identity, sort_keys=True, default=str)
             bucket = paired.setdefault((axis, family, condition, metric), {})
             for seed, value, _count in per_run.values():
                 bucket.setdefault(axis_value, {}).setdefault(seed, []).append(value)
@@ -311,6 +341,7 @@ def report(input_dir, out_dir):
                 contrast_rows.append(
                     {
                         "axis": axis,
+                        "family_id": hashlib.sha256(_family.encode()).hexdigest()[:16],
                         "left": left,
                         "right": right,
                         "condition": condition,
@@ -334,13 +365,20 @@ def report(input_dir, out_dir):
             w.writerows(contrast_rows)
     factorial_groups = {}
     for (base, condition, metric), per_run in run_values.items():
-        family = base[1:15] + base[17:]
-        factor = (base[15], base[16])
+        _condition_id, identity_json = base
+        identity = json.loads(identity_json)
+        if "horizon" not in identity or "spectral_rho" not in identity:
+            continue
+        family_identity = dict(identity)
+        family_identity.pop("horizon", None)
+        family_identity.pop("spectral_rho", None)
+        family = json.dumps(family_identity, sort_keys=True, default=str)
+        factor = (identity["horizon"], identity["spectral_rho"])
         cell = factorial_groups.setdefault((family, condition, metric), {})
         for seed, value, _count in per_run.values():
             cell.setdefault(factor, {}).setdefault(seed, []).append(value)
     factorial_rows = []
-    for (_family, condition, metric), cells in factorial_groups.items():
+    for (family, condition, metric), cells in factorial_groups.items():
         horizons = sorted({factor[0] for factor in cells}, key=str)
         rhos = sorted({factor[1] for factor in cells}, key=str)
         for low_horizon_index, low_horizon in enumerate(horizons):
@@ -370,6 +408,9 @@ def report(input_dir, out_dir):
                         factorial_rows.append(
                             {
                                 "contrast": "horizon_x_spectral_rho",
+                                "family_id": hashlib.sha256(
+                                    family.encode()
+                                ).hexdigest()[:16],
                                 "horizon_low": low_horizon,
                                 "horizon_high": high_horizon,
                                 "rho_low": low_rho,

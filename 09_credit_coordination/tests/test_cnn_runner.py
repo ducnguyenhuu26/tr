@@ -43,8 +43,10 @@ def test_public_cnn_runner_smokes_strict_bp_grouped_and_spectral(tmp_path):
     configurations = (
         ("strict", "ranking_ffa", 1, 0.0),
         ("bp", "aggregate_bp", 1, 0.0),
-        ("grouped", "ranking_ffa", 3, 0.0),
-        ("spectral", "ranking_ffa", 1, 0.5),
+        ("e4_h1_rho0", "ranking_ffa", 1, 0.0),
+        ("e4_h1_rho1", "ranking_ffa", 1, 1.0),
+        ("e4_h3_rho0", "ranking_ffa", 3, 0.0),
+        ("e4_h3_rho1", "ranking_ffa", 3, 1.0),
     )
     for name, method, horizon, rho in configurations:
         output = tmp_path / name
@@ -64,6 +66,7 @@ def test_public_cnn_runner_smokes_strict_bp_grouped_and_spectral(tmp_path):
             "spectral_rho": rho,
             "diagnostic_per_class": 1,
             "goodness_gram_pairs": 0,
+            "spectral_diagnostics": name.startswith("e4_"),
         }
         result = run(config, output)
         assert result["status"] == "ok"
@@ -77,8 +80,19 @@ def test_public_cnn_runner_smokes_strict_bp_grouped_and_spectral(tmp_path):
             assert any(
                 row["gradient_kind"] == "executed_grouped_local" for row in layers
             )
-        spectral = list(csv.DictReader((output / "spectral.csv").open(newline="")))
-        assert spectral and spectral[-1]["raw_CUE"] != ""
+        if name.startswith("e4_"):
+            spectral = list(csv.DictReader((output / "spectral.csv").open(newline="")))
+            assert spectral and spectral[-1]["raw_CUE"] != ""
+            assert spectral[-1]["spectral_blocks"] != ""
+            block_metrics = __import__("json").loads(spectral[-1]["spectral_blocks"])
+            reference_d = horizon * sum(row["raw_dot"] for row in block_metrics)
+            reference_o = horizon * sum(row["raw_O"] for row in block_metrics)
+            assert float(spectral[-1]["raw_CUE"]) == __import__("pytest").approx(
+                reference_d / reference_o, abs=1e-6
+            )
+            assert all(row["task_gradient_norm"] >= 0 for row in block_metrics)
+        else:
+            assert not (output / "spectral.csv").exists()
 
 
 def test_common_experiment_job_dispatches_registered_cnn(tmp_path):

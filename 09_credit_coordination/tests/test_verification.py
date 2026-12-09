@@ -80,6 +80,42 @@ def test_goodness_gram_rank_is_invariant_to_small_scale():
         assert result["rank"] == 2
 
 
+def test_goodness_gram_matches_exact_rank_deficient_and_zero_references(monkeypatch):
+    p = torch.tensor([0.3, -0.7, 1.1], dtype=torch.float64, requires_grad=True)
+    x = torch.tensor(
+        [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0, 2.0, 0.0]],
+        dtype=torch.float64,
+    )
+    score = (x @ p).square()
+    jacobian = torch.stack(
+        [torch.autograd.grad(value, p, retain_graph=True)[0] for value in score]
+    )
+    expected = jacobian @ jacobian.T
+
+    copied_shapes = []
+    original_cpu = torch.Tensor.cpu
+
+    def track_cpu(tensor, *args, **kwargs):
+        copied_shapes.append(tuple(tensor.shape))
+        return original_cpu(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", track_cpu)
+    actual = goodness_gram(score, [p], reference_fp64=True, score_chunk_size=1)
+    assert torch.allclose(
+        torch.tensor(actual["eigenvalues"], dtype=torch.float64),
+        torch.linalg.eigvalsh(expected),
+        atol=1e-11,
+        rtol=1e-11,
+    )
+    assert actual["rank"] == 2 and actual["full_condition_status"] == "rank_deficient"
+    assert all(shape == (3,) for shape in copied_shapes)
+
+    zero_score = (p.sum() * 0).expand(3)
+    zero = goodness_gram(zero_score, [p], reference_fp64=True)
+    assert zero["rank"] == 0 and zero["eig_max"] == 0.0
+    assert zero["full_condition_status"] == "rank_deficient"
+
+
 def test_diagnostics_do_not_change_mode_parameters_or_rng():
     torch.manual_seed(71)
     model = TheoryResidualMLP(2, 6, input_dim=12, classes=3).double().train()

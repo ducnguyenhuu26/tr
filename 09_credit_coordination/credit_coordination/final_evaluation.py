@@ -17,7 +17,11 @@ from .datasets_v2 import (
     DecodedCIFARDataset,
     cifar_preprocessing,
 )
-from .experiments import config_hash, initialize_cuda_device
+from .experiments import (
+    config_hash,
+    checkpoint_config_hash,
+    initialize_cuda_device,
+)
 
 DEEPER_COMMIT = "f6f5e481a5fa97f89a73c9de3049f5239117ca35"
 NATIVE_COMMIT = "acb343c5b53149ca790b397b68433c18468f000e"
@@ -140,6 +144,8 @@ def evaluate(
             "held-out data access requires --confirm-final after settings are frozen"
         )
     is_native = Path(checkpoint).name == "native_checkpoint.pt"
+    is_sgr = False
+    is_mlp = False
     if is_native:
         model, native_output, native_module, native_metadata, state = _native_model(
             checkpoint, baseline_source_root, torch.device("cpu")
@@ -147,9 +153,24 @@ def evaluate(
         cfg = state.get("config")
     else:
         state = torch.load(checkpoint, map_location="cpu", weights_only=False)
-        cfg = state.get("config")
+        cfg = state.get("config") or state.get("resolved_config")
+        is_sgr = isinstance(cfg, dict) and cfg.get("method") == "sgr"
+        is_mlp = isinstance(cfg, dict) and not cfg.get("architecture") and not is_sgr
+    hash_config = (
+        (state.get("resolved_config") if (is_mlp or is_sgr) else state.get("config"))
+        if not is_native
+        else state.get("config")
+    )
+    saved_hash = state.get("config_hash")
+    hash_version = int(state.get("checkpoint_hash_version", 1))
+    expected_hash = (
+        checkpoint_config_hash(hash_config) if isinstance(hash_config, dict) else None
+    )
+    legacy_hash = config_hash(hash_config) if isinstance(hash_config, dict) else None
     if not isinstance(cfg, dict) or (
-        not is_native and state.get("config_hash") != config_hash(cfg)
+        not is_native
+        and saved_hash != expected_hash
+        and not (hash_version < 2 and saved_hash == legacy_hash)
     ):
         raise ValueError("checkpoint configuration hash mismatch")
     status_path = Path(checkpoint).parent / "status.json"
@@ -160,7 +181,14 @@ def evaluate(
     saved_epoch = int(state.get("epoch", -1))
     if (
         status.get("status") != "ok"
-        or status.get("config_hash") != state["config_hash"]
+        or (
+            status.get("config_hash") != saved_hash
+            and not (hash_version < 2 and status.get("config_hash") is None)
+        )
+        or (
+            cfg.get("run_id") is not None
+            and status.get("run_id") not in (None, cfg.get("run_id"))
+        )
         or (is_native and status.get("source_commit") != NATIVE_COMMIT)
     ):
         raise ValueError(
@@ -226,6 +254,80 @@ def evaluate(
         )
         model.load_state_dict(state["model"])
         name = "cifar10_deeperforward"
+    elif is_sgr or is_mlp:
+        name = cfg["dataset"]
+        if name in ("cifar10", "cifar100"):
+            base = torchvision_cifar(name, data_root, train=False)
+            if is_sgr:
+                mean = (
+                    (0.4914, 0.4822, 0.4465)
+                    if name == "cifar10"
+                    else (0.5071, 0.4867, 0.4408)
+                )
+                std = (
+                    (0.2470, 0.2435, 0.2616)
+                    if name == "cifar10"
+                    else (0.2675, 0.2565, 0.2761)
+                )
+                ds = DecodedCIFARDataset(base, mean, std)
+            else:
+                if name != "cifar10":
+                    raise ValueError(
+                        "the registered MLP adapter supports CIFAR-10 only"
+                    )
+                mean, std = cifar_preprocessing("cifar10")
+                ds = DecodedCIFARDataset(base, mean, std)
+        elif name == "tiny_imagenet" and is_sgr:
+            ds = TinyImageNetDataset(data_root, split="heldout", expected_classes=200)
+        else:
+            raise ValueError(
+                "final held-out evaluation is unavailable for this adapter dataset"
+            )
+        dev = initialize_cuda_device(device)
+        if is_sgr:
+            from .sgr_runner import SGRLocalHead
+
+            classes = int(cfg.get("classes", 10 if name == "cifar10" else 100))
+            model = RankingCNN(
+                cfg.get("architecture", "cnn3"),
+                classes=classes,
+                width_multiplier=float(cfg.get("width_multiplier", 1.0)),
+                residual_blocks=int(cfg.get("residual_blocks", 6)),
+            )
+            channels = []
+            for block in model.blocks:
+                conv = next(
+                    (
+                        module
+                        for module in reversed(list(block.modules()))
+                        if isinstance(module, torch.nn.Conv2d)
+                    ),
+                    None,
+                )
+                if conv is None:
+                    raise ValueError(
+                        "SGR checkpoint architecture has no convolutional block"
+                    )
+                channels.append(conv.out_channels)
+            heads = torch.nn.ModuleList([SGRLocalHead(c, classes) for c in channels])
+            model.load_state_dict(state["model"])
+            heads.load_state_dict(state["heads"])
+            heads = heads.to(dev).eval()
+        else:
+            from .models import TheoryResidualMLP
+
+            classes = int(cfg.get("classes", 10))
+            model = TheoryResidualMLP(
+                depth=int(cfg["depth"]),
+                width=int(cfg["width"]),
+                input_dim=int(cfg.get("input_dim", 3072)),
+                classes=classes,
+                eps=float(cfg.get("eps", 1e-5)),
+                norm_placement=cfg.get("norm_placement", "post_linear"),
+                label_embedding_norm=float(cfg.get("label_embedding_norm", 1.0)),
+            )
+            model.load_state_dict(state["model"])
+        model = model.to(dev)
     else:
         name = cfg["dataset"]
         if name in ("cifar10", "cifar100"):
@@ -263,6 +365,11 @@ def evaluate(
                 )
                 accuracy = evaluator(model, [(x, y)], dev)
                 correct += round(float(accuracy) * len(y))
+            elif is_sgr:
+                hidden = model.stem(x) if hasattr(model, "stem") else x
+                for block in model.blocks:
+                    hidden = block(hidden)
+                correct += int((heads[-1](hidden).argmax(1) == y).sum())
             elif is_native and native_output == "lpredsim":
                 activations = x
                 for block in model.blocks:

@@ -22,6 +22,7 @@ from .experiments import (
     atomic_save,
     atomic_csv,
     config_hash,
+    checkpoint_config_hash,
     initialize_cuda_device,
 )
 from .diagnostics import aggregate_diagnostics, grouped_cnn_diagnostics
@@ -121,7 +122,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
         residual_blocks=int(cfg.get("residual_blocks", 6)),
     ).to(device)
     parameter_count = sum(p.numel() for p in model.parameters())
-    key = config_hash(cfg)
+    key = checkpoint_config_hash(cfg)
     resolved = {
         **cfg,
         "run_id": run_id,
@@ -142,6 +143,9 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
         "diagnostic_probe_bank": probes,
         "validation_negative_labels": validation_negatives.tolist(),
         "threshold_calibration_policy": "fixed_requested",
+        "threshold_policy": "fixed_requested",
+        "threshold_value": float(cfg.get("threshold", 2.0)),
+        "checkpoint_hash_version": 2,
         "heldout_evaluation": "separate explicit final_evaluation command",
     }
     (out / "config_resolved.json").write_text(json.dumps(resolved, indent=2))
@@ -211,6 +215,13 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
             *range(0, int(cfg["epochs"]) + 1, diagnostic_every),
         }
     diagnostic_epochs.add(int(cfg["epochs"]))
+    retained_epochs = {
+        int(value) for value in cfg.get("retained_checkpoint_epochs", [])
+    }
+    if not cfg.get("retained_checkpoint_epochs"):
+        retained_epochs = {0, 1, 5, 10, 20, *range(20, int(cfg["epochs"]) + 1, 20)}
+    retained_epochs.add(int(cfg["epochs"]))
+    retained_epochs &= set(range(0, int(cfg["epochs"]) + 1))
 
     local_kind = "threshold" if cfg["method"] == "threshold_ffa" else "ranking"
     is_bp = cfg["method"] == "aggregate_bp"
@@ -251,7 +262,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
             horizon=horizon,
             goodness_pairs=goodness_pairs,
         )
-        return SimpleNamespace(**values, terminal_residual=None), None
+        return SimpleNamespace(**values), None
 
     def persist(epoch, train_loss):
         model.eval()
@@ -579,29 +590,44 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
             spectral_rows,
             ("run_id", "epoch", "step", "parameter_index"),
         )
-        atomic_save(
-            {
-                "model": model.state_dict(),
-                "optimizer": opt.state_dict(),
-                "epoch": epoch,
-                "config": cfg,
-                "config_hash": key,
-                "rows": rows,
-                "credit": credit,
-                "steps": steps,
-                "interventions": intervention_rows,
-                "spectral": spectral_rows,
-                "layers": layer_rows,
-                "torch_rng": torch.get_rng_state(),
-                "python_rng": random.getstate(),
-                "numpy_rng": np.random.get_state(),
-                "loader_rng": train.generator.get_state(),
-                "cuda_rng": (
-                    torch.cuda.get_rng_state_all() if device.type == "cuda" else None
-                ),
+        checkpoint_state = {
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "epoch": epoch,
+            "config": cfg,
+            "resolved_config": resolved,
+            "config_hash": key,
+            "checkpoint_hash_version": 2,
+            "rows": rows,
+            "credit": credit,
+            "steps": steps,
+            "interventions": intervention_rows,
+            "spectral": spectral_rows,
+            "layers": layer_rows,
+            "torch_rng": torch.get_rng_state(),
+            "python_rng": random.getstate(),
+            "numpy_rng": np.random.get_state(),
+            "loader_rng": train.generator.get_state(),
+            "cuda_rng": (
+                torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+            ),
+            "class_count": classes,
+            "diagnostic_probe_bank": probes,
+            "split_fingerprint": {
+                "train_index_sha256": resolved["train_index_sha256"],
+                "validation_index_sha256": resolved["validation_index_sha256"],
             },
-            checkpoint,
-        )
+            "threshold_policy": resolved["threshold_policy"],
+            "threshold_value": resolved["threshold_value"],
+        }
+        atomic_save(checkpoint_state, checkpoint)
+        if epoch in retained_epochs:
+            retained_dir = out / "checkpoints"
+            retained_dir.mkdir(exist_ok=True)
+            atomic_save(
+                checkpoint_state,
+                retained_dir / f"epoch-{epoch:04d}.pt",
+            )
 
     began = time.monotonic()
     run_status = "ok"
@@ -615,29 +641,41 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
             y = y.to(device)
             neg = uniform_wrong_labels(y, classes)
             opt.zero_grad(set_to_none=True)
-            collect_spectral = batch_index == 0 and epoch in diagnostic_epochs
+            collect_spectral = (
+                bool(cfg.get("spectral_diagnostics", False))
+                and batch_index == 0
+                and epoch in diagnostic_epochs
+            )
             task_gradients = None
-            if collect_spectral and float(cfg.get("spectral_rho", 0.0)) > 0:
+            physical_blocks = [
+                model.block_parameters(index) for index in range(len(model.blocks))
+            ]
+            if collect_spectral:
                 owned_parameters = list(model.parameters())
-                batch_norm_buffers = [
-                    (buffer, buffer.detach().clone())
-                    for module in model.modules()
-                    if isinstance(module, torch.nn.modules.batchnorm._BatchNorm)
-                    for buffer in (
-                        module.running_mean,
-                        module.running_var,
-                        module.num_batches_tracked,
-                    )
-                    if buffer is not None
+                buffers = [
+                    (buffer, buffer.detach().clone()) for buffer in model.buffers()
                 ]
-                task_margins, _, _ = model.margins(x, y, neg)
-                task_objective = pair_loss(torch.stack(task_margins).mean(0))
-                task_gradients = torch.autograd.grad(
-                    task_objective, owned_parameters, allow_unused=True
+                cpu_rng = torch.get_rng_state()
+                cuda_rng = (
+                    torch.cuda.get_rng_state_all() if x.device.type == "cuda" else None
                 )
-                with torch.no_grad():
-                    for buffer, old_value in batch_norm_buffers:
-                        buffer.copy_(old_value)
+                python_rng = random.getstate()
+                numpy_rng = np.random.get_state()
+                try:
+                    task_margins, _, _ = model.margins(x, y, neg)
+                    task_objective = pair_loss(torch.stack(task_margins).mean(0))
+                    task_gradients = torch.autograd.grad(
+                        task_objective, owned_parameters, allow_unused=True
+                    )
+                finally:
+                    with torch.no_grad():
+                        for buffer, old_value in buffers:
+                            buffer.copy_(old_value)
+                    torch.set_rng_state(cpu_rng)
+                    if cuda_rng is not None:
+                        torch.cuda.set_rng_state_all(cuda_rng)
+                    random.setstate(python_rng)
+                    np.random.set_state(numpy_rng)
             loss = model.losses(
                 x,
                 y,
@@ -653,7 +691,15 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
                 float(cfg.get("spectral_rho", 0.0)),
                 collect=collect_spectral,
                 depth=len(model.blocks),
-                task_gradients=task_gradients,
+                task_gradients=(
+                    {
+                        id(parameter): gradient
+                        for parameter, gradient in zip(owned_parameters, task_gradients)
+                    }
+                    if collect_spectral
+                    else None
+                ),
+                blocks=physical_blocks,
             )
             if spectral is not None:
                 spectral_rows[:] = [
@@ -685,6 +731,9 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
                             else "zero applied update norm"
                         ),
                         "spectral_weights": json.dumps(spectral["spectral_weights"]),
+                        "spectral_blocks": json.dumps(spectral["block_metrics"]),
+                        "raw_cue_reason": spectral["raw_cue_reason"],
+                        "applied_cue_reason": spectral["applied_cue_reason"],
                         "precision": spectral["precision"],
                     }
                 )
@@ -709,6 +758,14 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
         "classes": classes,
         "parameters": parameter_count,
         "config_hash": key,
+        "retained_checkpoint_epochs": (
+            sorted(
+                int(path.stem.removeprefix("epoch-"))
+                for path in (out / "checkpoints").glob("epoch-*.pt")
+            )
+            if (out / "checkpoints").is_dir()
+            else []
+        ),
         "official_test_evaluated": False,
         "peak_cuda_bytes": (
             torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None

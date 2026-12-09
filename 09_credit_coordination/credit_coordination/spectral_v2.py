@@ -6,7 +6,7 @@ the returned tensor to the same pre-update parameter snapshot.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import torch
 
@@ -61,6 +61,7 @@ def spectral_optimizer_step(
     collect: bool = False,
     depth: int = 1,
     task_gradients=None,
+    blocks=None,
 ):
     """Advance once and transform convolution deltas without changing optimizer state.
 
@@ -72,6 +73,21 @@ def spectral_optimizer_step(
     if depth < 1:
         raise ValueError("depth must be positive")
     owned = list(parameters)
+    if not owned:
+        raise ValueError("spectral optimizer requires owned parameters")
+    if blocks is None:
+        physical_blocks = [[parameter] for parameter in owned]
+    else:
+        physical_blocks = [list(block) for block in blocks]
+        if len(physical_blocks) != depth:
+            raise ValueError("physical block count must match depth")
+        flattened = [parameter for block in physical_blocks for parameter in block]
+        if len({id(parameter) for parameter in flattened}) != len(flattened):
+            raise ValueError("physical parameter ownership must be unique")
+        if {id(parameter) for parameter in flattened} != {
+            id(parameter) for parameter in owned
+        }:
+            raise ValueError("physical blocks must own every optimizer parameter once")
     if rho == 0 and not collect:
         optimizer.step()
         return None
@@ -89,27 +105,38 @@ def spectral_optimizer_step(
             parameter.copy_(old + transform_update(delta, rho=rho))
         return None
 
+    if task_gradients is None:
+        raise ValueError("collection requires explicit full-task gradients")
+
     before = [parameter.detach().clone() for parameter in owned]
-    if collect and task_gradients is not None:
+    if isinstance(task_gradients, Mapping):
         if len(task_gradients) != len(owned):
-            raise ValueError("task_gradients must align with owned parameters")
-        gradients = [
-            None if gradient is None else gradient.detach().clone()
-            for gradient in task_gradients
-        ]
+            raise ValueError("task gradient mapping must cover owned parameters")
+        gradients = []
+        for parameter in owned:
+            gradient = (
+                task_gradients[id(parameter)]
+                if id(parameter) in task_gradients
+                else task_gradients.get(parameter)
+            )
+            gradients.append(None if gradient is None else gradient.detach().clone())
     else:
-        gradients = [
-            None if parameter.grad is None else parameter.grad.detach().clone()
-            for parameter in owned
-        ]
+        if len(task_gradients) != len(owned):
+            raise ValueError("task gradients must align with owned parameters")
+        gradients = [None if g is None else g.detach().clone() for g in task_gradients]
+    gradient_by_id = {id(parameter): grad for parameter, grad in zip(owned, gradients)}
     conv_indices = [
         index
         for index, parameter in enumerate(owned)
-        if parameter.ndim == 4 and (rho > 0 or collect) and gradients[index] is not None
+        if parameter.ndim == 4 and (rho > 0 or collect) and parameter.grad is not None
     ]
     optimizer.step()
 
     raw_deltas = [parameter.detach() - old for parameter, old in zip(owned, before)]
+    delta_by_id = {id(parameter): delta for parameter, delta in zip(owned, raw_deltas)}
+    applied_delta_by_id = {
+        id(parameter): parameter.detach() - old for parameter, old in zip(owned, before)
+    }
     if rho > 0:
         for index in conv_indices:
             parameter = owned[index]
@@ -117,33 +144,57 @@ def spectral_optimizer_step(
                 before[index] + transform_update(raw_deltas[index], rho=rho)
             )
 
-    # The full partition is parameter-identity aligned, including biases,
-    # normalization parameters, and the untransformed stem/readout.
+    # Concatenated-vector reductions are evaluated without materializing the
+    # vector and include all block-owned trainable tensors (including stems).
+    block_metrics = []
     d_value = torch.zeros((), dtype=torch.float64, device=owned[0].device)
     o_value = torch.zeros_like(d_value)
-    for gradient, raw_delta, parameter, old in zip(
-        gradients, raw_deltas, owned, before
-    ):
-        if gradient is None:
-            continue
-        applied_delta = parameter.detach() - old
-        grad64 = gradient.to(torch.float64)
-        raw64 = raw_delta.to(torch.float64)
-        applied64 = applied_delta.to(torch.float64)
-        d_value += (grad64 * -raw64).sum()
-        o_value += torch.linalg.vector_norm(grad64) * torch.linalg.vector_norm(raw64)
-        # Retain applied values separately; the raw O is defined by the raw
-        # direction and the applied O by the applied direction.
     applied_d = torch.zeros_like(d_value)
-    applied_o = torch.zeros_like(o_value)
-    for gradient, parameter, old in zip(gradients, owned, before):
-        if gradient is None:
-            continue
-        grad64 = gradient.to(torch.float64)
-        applied64 = (parameter.detach() - old).to(torch.float64)
-        applied_d += (grad64 * -applied64).sum()
-        applied_o += torch.linalg.vector_norm(grad64) * torch.linalg.vector_norm(
-            applied64
+    applied_o = torch.zeros_like(d_value)
+    for block_index, block in enumerate(physical_blocks):
+        block_grads = [gradient_by_id[id(parameter)] for parameter in block]
+        raw_directions = [-delta_by_id[id(parameter)] for parameter in block]
+        applied_directions = [
+            -applied_delta_by_id[id(parameter)] for parameter in block
+        ]
+        grad_norm_sq = torch.zeros_like(d_value)
+        raw_norm_sq = torch.zeros_like(d_value)
+        applied_norm_sq = torch.zeros_like(d_value)
+        block_dot = torch.zeros_like(d_value)
+        applied_dot = torch.zeros_like(d_value)
+        for gradient, raw_u, applied_u in zip(
+            block_grads, raw_directions, applied_directions
+        ):
+            raw64 = raw_u.to(torch.float64)
+            applied64 = applied_u.to(torch.float64)
+            raw_norm_sq += raw64.square().sum()
+            applied_norm_sq += applied64.square().sum()
+            if gradient is None:
+                continue
+            grad64 = gradient.to(torch.float64)
+            grad_norm_sq += grad64.square().sum()
+            block_dot += (grad64 * raw64).sum()
+            applied_dot += (grad64 * applied64).sum()
+        grad_norm = grad_norm_sq.clamp_min(0).sqrt()
+        raw_norm = raw_norm_sq.clamp_min(0).sqrt()
+        applied_norm = applied_norm_sq.clamp_min(0).sqrt()
+        raw_block_o = grad_norm * raw_norm
+        applied_block_o = grad_norm * applied_norm
+        d_value += block_dot
+        o_value += raw_block_o
+        applied_d += applied_dot
+        applied_o += applied_block_o
+        block_metrics.append(
+            {
+                "block_id": block_index + 1,
+                "task_gradient_norm": float(grad_norm),
+                "raw_update_norm": float(raw_norm),
+                "applied_update_norm": float(applied_norm),
+                "raw_dot": float(block_dot),
+                "applied_dot": float(applied_dot),
+                "raw_O": float(raw_block_o),
+                "applied_O": float(applied_block_o),
+            }
         )
 
     spectral = []
@@ -165,6 +216,16 @@ def spectral_optimizer_step(
                 "parameter_index": index,
                 "raw_rank": int((raw_s > raw_tol).sum()),
                 "applied_rank": int((applied_s > applied_tol).sum()),
+                "raw_participation_rank": float(
+                    raw_s.sum().square()
+                    / raw_s.square().sum().clamp_min(torch.finfo(raw_s.dtype).tiny)
+                ),
+                "applied_participation_rank": float(
+                    applied_s.sum().square()
+                    / applied_s.square()
+                    .sum()
+                    .clamp_min(torch.finfo(applied_s.dtype).tiny)
+                ),
                 "raw_singular_values": raw_s.cpu().tolist(),
                 "applied_singular_values": applied_s.cpu().tolist(),
                 "raw_norm": float(torch.linalg.vector_norm(raw)),
@@ -175,6 +236,11 @@ def spectral_optimizer_step(
                         - torch.linalg.vector_norm(raw)
                     ).abs()
                 ),
+                "rounding_tolerance": float(
+                    torch.finfo(applied.dtype).eps
+                    * max(applied.shape)
+                    * torch.linalg.vector_norm(raw).clamp_min(1.0)
+                ),
             }
         )
     raw_o = float(o_value)
@@ -182,10 +248,27 @@ def spectral_optimizer_step(
     return {
         "raw_D": depth * float(d_value),
         "raw_O": depth * raw_o,
-        "raw_CUE": float(d_value / o_value) if raw_o > 0 else None,
+        "raw_CUE": (
+            float(d_value / o_value) if raw_o > 0 and torch.isfinite(o_value) else None
+        ),
+        "raw_cue_reason": (
+            None
+            if raw_o > 0 and torch.isfinite(o_value)
+            else "raw task-alignment denominator is zero or nonfinite"
+        ),
         "applied_D": depth * float(applied_d),
         "applied_O": depth * applied_o_value,
-        "applied_CUE": float(applied_d / applied_o) if applied_o_value > 0 else None,
+        "applied_CUE": (
+            float(applied_d / applied_o)
+            if applied_o_value > 0 and torch.isfinite(applied_o)
+            else None
+        ),
+        "applied_cue_reason": (
+            None
+            if applied_o_value > 0 and torch.isfinite(applied_o)
+            else "applied task-alignment denominator is zero or nonfinite"
+        ),
+        "block_metrics": block_metrics,
         "spectral_weights": spectral,
         "precision": "float32_svd_float64_scalar_reductions",
     }

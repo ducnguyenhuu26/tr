@@ -54,12 +54,11 @@ def goodness_gram(
         raise ValueError("score_chunk_size must be positive")
     flattened_score = score.reshape(-1)
     score_count = flattened_score.numel()
-    output_device = score.device
     output_dtype = torch.float64 if reference_fp64 else torch.float32
     # Accumulate J J^T parameter by parameter. At most one parameter's
     # score-by-weight Jacobian is resident at a time; batches of score VJPs
     # bound accelerator memory independently of the full block parameter count.
-    H = torch.zeros((score_count, score_count), dtype=output_dtype, device="cpu")
+    H = torch.zeros((score_count, score_count), dtype=output_dtype, device=score.device)
     chunks = [
         (start, min(start + score_chunk_size, score_count))
         for start in range(0, score_count, score_chunk_size)
@@ -88,13 +87,13 @@ def goodness_gram(
                 chunk = torch.zeros(
                     (end - start, parameter.numel()),
                     dtype=output_dtype,
-                    device="cpu",
+                    device=score.device,
                 )
             else:
                 chunk = (
                     gradient.reshape(end - start, -1)
                     .detach()
-                    .to(device="cpu", dtype=output_dtype)
+                    .to(device=score.device, dtype=output_dtype)
                 )
             jacobian_chunks.append(chunk)
         parameter_jacobian = torch.cat(jacobian_chunks, dim=0)
@@ -111,7 +110,7 @@ def goodness_gram(
         float(eigenvalues.max() / positive.min()) if positive.numel() else math.inf
     )
     return {
-        "eigenvalues": eigenvalues.cpu().tolist(),
+        "eigenvalues": eigenvalues.detach().cpu().tolist(),
         "rank": rank,
         "effective_rank": float(
             eigenvalues.clamp_min(0).sum().square()
@@ -535,6 +534,7 @@ def grouped_cnn_diagnostics(
                 else "one or more grouped activation errors are undefined"
             ),
             "balance_error_scaled": None,
+            "terminal_residual": None,
             "balance_reason": "grouped objective has no asserted B/Q/V/X decomposition",
             "valid": valid,
             "invalid_reason": None if valid else "zero or nonfinite grouped O",

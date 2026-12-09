@@ -88,8 +88,18 @@ def test_spectral_diagnostics_are_collection_only_and_include_full_partition(
 
     optimizer.zero_grad(set_to_none=True)
     model(x).square().sum().backward()
+    owned = list(model.parameters())
+    task_gradients = {
+        id(parameter): parameter.grad.detach().clone() for parameter in owned
+    }
     result = spectral_optimizer_step(
-        optimizer, model.parameters(), 0.7, collect=True, depth=2
+        optimizer,
+        owned,
+        0.7,
+        collect=True,
+        depth=2,
+        task_gradients=task_gradients,
+        blocks=[owned[:2], owned[2:]],
     )
     assert signature_calls == 2
     assert result["raw_CUE"] == pytest.approx(1.0, abs=1e-6)
@@ -108,10 +118,79 @@ def test_zero_delta_collection_returns_undefined_cue_and_rho_zero_is_ordinary(
         "credit_coordination.spectral_v2.transform_update",
         lambda *args, **kwargs: pytest.fail("rho=0 must not transform updates"),
     )
-    result = spectral_optimizer_step(optimizer, [parameter], 0.0, collect=True)
+    result = spectral_optimizer_step(
+        optimizer,
+        [parameter],
+        0.0,
+        collect=True,
+        task_gradients={id(parameter): torch.zeros_like(parameter)},
+    )
     assert result["raw_CUE"] is None
     assert result["applied_CUE"] is None
     assert torch.equal(parameter, torch.ones_like(parameter))
+
+
+def test_block_cue_uses_concatenated_norm_and_all_owned_tensor_types():
+    weight = torch.nn.Parameter(torch.tensor([[[[10.0]]], [[[10.0]]]]))
+    bias = torch.nn.Parameter(torch.tensor([10.0]))
+    assigned_stem = torch.nn.Parameter(torch.tensor([10.0]))
+    owned = [weight, bias, assigned_stem]
+    update = [
+        torch.tensor([[[[2.0]]], [[[1.0]]]]),
+        torch.tensor([1.0]),
+        torch.tensor([-1.0]),
+    ]
+    task = [
+        torch.tensor([[[[1.0]]], [[[2.0]]]]),
+        torch.tensor([2.0]),
+        torch.tensor([0.5]),
+    ]
+    optimizer = torch.optim.SGD(owned, lr=1.0)
+    for parameter, delta_direction in zip(owned, update):
+        parameter.grad = delta_direction.clone()
+    initial = [parameter.detach().clone() for parameter in owned]
+    result = spectral_optimizer_step(
+        optimizer,
+        owned,
+        0.0,
+        collect=True,
+        depth=1,
+        task_gradients={
+            id(parameter): gradient for parameter, gradient in zip(owned, task)
+        },
+        blocks=[[weight, bias, assigned_stem]],
+    )
+    raw_u = [old - parameter.detach() for old, parameter in zip(initial, owned)]
+    b_flat = torch.cat([gradient.reshape(-1).double() for gradient in task])
+    u_flat = torch.cat([direction.reshape(-1).double() for direction in raw_u])
+    reference = float(torch.dot(b_flat, u_flat) / (b_flat.norm() * u_flat.norm()))
+    assert result["raw_CUE"] == pytest.approx(reference, abs=1e-7)
+    assert result["applied_CUE"] == pytest.approx(reference, abs=1e-7)
+    assert result["block_metrics"][0]["raw_update_norm"] == pytest.approx(
+        float(u_flat.norm())
+    )
+
+
+def test_two_tensor_block_cue_is_point_eight():
+    first = torch.nn.Parameter(torch.tensor([5.0]))
+    second = torch.nn.Parameter(torch.tensor([5.0]))
+    owned = [first, second]
+    optimizer = torch.optim.SGD(owned, lr=1.0)
+    first.grad = torch.tensor([2.0])
+    second.grad = torch.tensor([1.0])
+    result = spectral_optimizer_step(
+        optimizer,
+        owned,
+        0.0,
+        collect=True,
+        depth=1,
+        task_gradients={
+            id(first): torch.tensor([1.0]),
+            id(second): torch.tensor([2.0]),
+        },
+        blocks=[[first, second]],
+    )
+    assert result["raw_CUE"] == pytest.approx(0.8)
 
 
 @pytest.mark.skipif(

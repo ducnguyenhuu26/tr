@@ -6,6 +6,7 @@ import argparse
 import json
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -19,8 +20,12 @@ from .datasets_v2 import (
     make_probe_bank,
     stratified_split,
 )
-from .diagnostics import aggregate_diagnostics
-from .experiments import config_hash, dataset as load_mlp_datasets
+from .diagnostics import aggregate_diagnostics, grouped_cnn_diagnostics
+from .experiments import (
+    checkpoint_config_hash,
+    config_hash,
+    dataset as load_mlp_datasets,
+)
 from .interventions import (
     evaluate_matched_steps,
     gradients_for_task_and_local,
@@ -57,11 +62,23 @@ def _load_cnn_fixture(config):
     else:
         raise ValueError(f"unsupported checkpoint dataset: {name}")
     train_ids, validation_ids = stratified_split(
-        labels, int(config["seed"]), float(config.get("validation_fraction", 0.2))
+        labels, int(config["seed"]), float(config.get("validation_fraction", 0.1))
     )
     probe = config.get("diagnostic_probe_bank")
     if not probe:
-        classes = int(config.get("classes", 10 if name == "cifar10" else 100))
+        classes = int(
+            config.get(
+                "class_count",
+                config.get(
+                    "classes",
+                    (
+                        200
+                        if name == "tiny_imagenet"
+                        else (10 if name == "cifar10" else 100)
+                    ),
+                ),
+            )
+        )
         image_size = (
             64 if name == "tiny_imagenet" else (16 if name == "synthetic" else 32)
         )
@@ -81,7 +98,24 @@ def _load_cnn_fixture(config):
     images = torch.stack([item[0] for item in batch])
     labels_batch = torch.tensor([int(item[1]) for item in batch])
     negatives = torch.tensor(record["negative_labels"], dtype=torch.long)
-    return images, labels_batch, negatives, record
+    import hashlib
+
+    return (
+        images,
+        labels_batch,
+        negatives,
+        {
+            **record,
+            "split_fingerprint": {
+                "train_index_sha256": hashlib.sha256(
+                    json.dumps(train_ids).encode()
+                ).hexdigest(),
+                "validation_index_sha256": hashlib.sha256(
+                    json.dumps(validation_ids).encode()
+                ).hexdigest(),
+            },
+        },
+    )
 
 
 def _load_mlp_fixture(config):
@@ -122,29 +156,56 @@ def analyze_checkpoint(
     e7=False,
 ):
     checkpoint_path = Path(checkpoint)
-    run_directory = checkpoint_path.parent
+    run_directory = (
+        checkpoint_path.parent.parent
+        if checkpoint_path.parent.name == "checkpoints"
+        else checkpoint_path.parent
+    )
     status_path = run_directory / "status.json"
     if not status_path.is_file():
         raise ValueError("checkpoint analysis requires its run status file")
     state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     status = json.loads(status_path.read_text(encoding="utf-8"))
-    config = state.get("resolved_config", state.get("config"))
+    resolved_config = state.get("resolved_config", state.get("config"))
+    raw_config = state.get("config")
+    config = {**(raw_config or {}), **(resolved_config or {})}
     if not isinstance(config, dict):
         raise ValueError("checkpoint has no resolved configuration")
     saved_hash = state.get("config_hash")
-    expected_hash = config_hash(config)
-    if saved_hash != expected_hash or status.get("config_hash") not in (
-        None,
-        saved_hash,
+    hash_config = raw_config if isinstance(raw_config, dict) else resolved_config
+    expected_hash = checkpoint_config_hash(hash_config)
+    legacy_hash = config_hash(hash_config)
+    hash_version = int(state.get("checkpoint_hash_version", 1))
+    if (
+        saved_hash != expected_hash
+        and not (hash_version < 2 and saved_hash == legacy_hash)
+    ) or (
+        status.get("config_hash") != saved_hash
+        and not (hash_version < 2 and status.get("config_hash") is None)
     ):
         raise ValueError("checkpoint/config/status identity validation failed")
+    if state.get("class_count") is not None and int(state["class_count"]) != int(
+        config.get("class_count", config.get("classes", 10))
+    ):
+        raise ValueError("checkpoint class-count metadata mismatch")
+    if (
+        config.get("architecture")
+        and hash_version >= 2
+        and not state.get("diagnostic_probe_bank")
+    ):
+        raise ValueError("CNN checkpoint is missing its exact diagnostic probes")
     if status.get("status") != "ok":
         raise ValueError("checkpoint analysis requires a completed successful run")
     completed = int(status.get("completed_epochs", -1))
-    if (
-        completed < int(config.get("epochs", 0))
-        or int(state.get("epoch", -1)) != completed
-    ):
+    saved_epoch = int(state.get("epoch", -1))
+    retained = {int(value) for value in status.get("retained_checkpoint_epochs", [])}
+    is_latest = saved_epoch == completed and checkpoint_path.name == "checkpoint.pt"
+    is_retained = (
+        saved_epoch in retained
+        and saved_epoch <= completed
+        and checkpoint_path.parent.name == "checkpoints"
+    )
+    if completed < int(config.get("epochs", 0)) or not (is_latest or is_retained):
         raise ValueError("checkpoint epoch does not match completed run status")
     if data_root is not None:
         config["data_root"] = str(data_root)
@@ -154,8 +215,23 @@ def analyze_checkpoint(
 
     if config.get("architecture"):
         images, labels, negatives, probe = _load_cnn_fixture(config)
+        saved_split = state.get("split_fingerprint")
+        if saved_split is not None and saved_split != probe.get("split_fingerprint"):
+            raise ValueError(
+                "checkpoint training/validation split fingerprint mismatch"
+            )
         classes = int(
-            config.get("classes", 10 if config["dataset"] == "cifar10" else 100)
+            config.get(
+                "class_count",
+                config.get(
+                    "classes",
+                    (
+                        200
+                        if config["dataset"] == "tiny_imagenet"
+                        else (10 if config["dataset"] == "cifar10" else 100)
+                    ),
+                ),
+            )
         )
         model = RankingCNN(
             config["architecture"],
@@ -166,9 +242,9 @@ def analyze_checkpoint(
         method = config["method"]
         depth = len(model.blocks)
         local_kind = "threshold" if method == "threshold_ffa" else "ranking"
-        if int(config.get("horizon", 1)) != 1:
+        if int(config.get("horizon", 1)) != 1 and (e6 or e7):
             raise ValueError(
-                "grouped CNN diagnostics require a declared grouped objective"
+                "matched-step interventions are defined only for horizon-one CNN checkpoints"
             )
     else:
         images, labels, negatives, probe = _load_mlp_fixture(config)
@@ -194,25 +270,39 @@ def analyze_checkpoint(
     try:
         model.eval()
         gradient_kind = "actual_bp" if method == "aggregate_bp" else "actual_local"
-        diagnostic = (
-            aggregate_diagnostics(
-                model,
-                images,
-                labels,
-                negatives,
-                local_kind=local_kind,
-                threshold=float(config.get("threshold", 2.0)),
-                gradient_kind=gradient_kind,
-                goodness_pairs=int(config.get("goodness_gram_pairs", 0)),
+        if e3 and config.get("architecture") and int(config.get("horizon", 1)) > 1:
+            diagnostic = SimpleNamespace(
+                **grouped_cnn_diagnostics(
+                    model,
+                    images,
+                    labels,
+                    negatives,
+                    method=method,
+                    threshold=float(config.get("threshold", 2.0)),
+                    horizon=int(config["horizon"]),
+                    goodness_pairs=int(config.get("goodness_gram_pairs", 0)),
+                )
             )
-            if e3
-            else None
-        )
+        else:
+            diagnostic = (
+                aggregate_diagnostics(
+                    model,
+                    images,
+                    labels,
+                    negatives,
+                    local_kind=local_kind,
+                    threshold=float(config.get("threshold", 2.0)),
+                    gradient_kind=gradient_kind,
+                    goodness_pairs=int(config.get("goodness_gram_pairs", 0)),
+                )
+                if e3
+                else None
+            )
         result = {
             "status": "ok",
             "checkpoint": str(checkpoint_path.resolve()),
             "config_hash": saved_hash,
-            "epoch": completed,
+            "epoch": saved_epoch,
             "method": method,
             "diagnostic_sample_ids": probe.get("sample_ids"),
             "negative_labels": probe.get("negative_labels"),
@@ -229,6 +319,11 @@ def analyze_checkpoint(
                 "ELC_per_layer": diagnostic.ELC_per_layer,
                 "balance_error_scaled": diagnostic.balance_error_scaled,
                 "terminal_residual": diagnostic.terminal_residual,
+                "gradient_kind": getattr(diagnostic, "gradient_kind", gradient_kind),
+                "objective": getattr(
+                    diagnostic, "objective", "mean-layer task objective"
+                ),
+                "balance_reason": getattr(diagnostic, "balance_reason", None),
                 "layers": diagnostic.layers,
             }
         if e6 or e7:
