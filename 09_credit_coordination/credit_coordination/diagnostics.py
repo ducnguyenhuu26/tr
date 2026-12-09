@@ -47,7 +47,12 @@ def goodness_gram(
     reference_fp64: bool = False,
     score_chunk_size: int = 8,
 ) -> dict:
-    """Exact score Jacobian Gram with bounded accelerator memory."""
+    """Exact score Jacobian Gram with bounded accelerator memory.
+
+    ``positive_spectrum_condition_number`` conditions only on retained positive
+    eigenvalues (and is ``None`` when none exist). ``condition_number`` describes
+    the full Gram and is infinite whenever it is numerically rank deficient.
+    """
     if not params:
         raise ValueError("goodness_gram requires at least one owned parameter")
     if score_chunk_size < 1:
@@ -106,9 +111,13 @@ def goodness_gram(
     positive = eigenvalues[eigenvalues > absolute_tolerance]
     rank = int((eigenvalues > absolute_tolerance).sum())
     full_rank = rank == len(eigenvalues)
-    condition = (
-        float(eigenvalues.max() / positive.min()) if positive.numel() else math.inf
+    positive_condition = (
+        float(eigenvalues.max() / positive.min()) if positive.numel() else None
     )
+    # `condition_number` is the condition number of the full Gram matrix;
+    # singular (numerically rank-deficient) Grams therefore have infinite
+    # condition. The positive-spectrum ratio remains available separately.
+    condition = positive_condition if full_rank else math.inf
     return {
         "eigenvalues": eigenvalues.detach().cpu().tolist(),
         "rank": rank,
@@ -123,7 +132,7 @@ def goodness_gram(
         "eig_min": float(eigenvalues.min()),
         "eig_min_positive": float(positive.min()) if positive.numel() else None,
         "eig_max": float(eigenvalues.max()),
-        "positive_spectrum_condition_number": condition,
+        "positive_spectrum_condition_number": positive_condition,
         "condition_number": condition,
         "full_condition_status": "finite" if full_rank else "rank_deficient",
         "rank_tolerance": relative_tolerance,

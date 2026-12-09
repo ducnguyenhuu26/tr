@@ -193,6 +193,67 @@ def test_two_tensor_block_cue_is_point_eight():
     assert result["raw_CUE"] == pytest.approx(0.8)
 
 
+def test_applied_cue_uses_final_transformed_convolution_update():
+    def run(rho):
+        kernel = torch.nn.Parameter(torch.zeros(2, 1, 1, 2))
+        optimizer = torch.optim.SGD([kernel], lr=1.0)
+        gradient = torch.tensor([[[[3.0, 0.0]]], [[[0.0, 1.0]]]])
+        kernel.grad = gradient.clone()
+        before = kernel.detach().clone()
+        metrics = spectral_optimizer_step(
+            optimizer,
+            [kernel],
+            rho,
+            collect=True,
+            depth=1,
+            task_gradients={id(kernel): gradient.clone()},
+            blocks=[[kernel]],
+        )
+        applied_u = before - kernel.detach()
+        return metrics, before, kernel.detach().clone(), applied_u
+
+    metrics, before, after, applied_u = run(1.0)
+    task = torch.tensor([3.0, 0.0, 0.0, 1.0], dtype=torch.float64)
+    raw_u = task
+    applied_flat = applied_u.reshape(-1).double()
+    raw_d = float(torch.dot(task, raw_u))
+    raw_o = float(task.norm() * raw_u.norm())
+    applied_d = float(torch.dot(task, applied_flat))
+    applied_o = float(task.norm() * applied_flat.norm())
+    assert metrics["raw_CUE"] == pytest.approx(1.0, abs=1e-7)
+    assert metrics["applied_CUE"] == pytest.approx(2.0 / (5.0**0.5), abs=1e-7)
+    assert metrics["raw_D"] == pytest.approx(raw_d, abs=1e-6)
+    assert metrics["raw_O"] == pytest.approx(raw_o, abs=1e-6)
+    assert metrics["applied_D"] == pytest.approx(applied_d, abs=1e-6)
+    assert metrics["applied_O"] == pytest.approx(applied_o, abs=1e-6)
+    assert metrics["block_metrics"][0]["raw_update_norm"] == pytest.approx(
+        float(raw_u.norm()), abs=1e-6
+    )
+    assert metrics["block_metrics"][0]["raw_dot"] == pytest.approx(raw_d, abs=1e-6)
+    assert metrics["block_metrics"][0]["applied_update_norm"] == pytest.approx(
+        float(applied_flat.norm()), abs=1e-6
+    )
+    assert metrics["block_metrics"][0]["applied_dot"] == pytest.approx(
+        applied_d, abs=1e-6
+    )
+    assert metrics["spectral_weights"][0]["raw_norm"] == pytest.approx(
+        metrics["spectral_weights"][0]["applied_norm"], abs=1e-6
+    )
+    assert metrics["applied_CUE"] == pytest.approx(applied_d / applied_o, abs=1e-7)
+    assert torch.allclose(
+        after.reshape(2, 2), torch.diag(torch.full((2,), -(5.0**0.5))), atol=1e-6
+    )
+
+    zero_metrics, zero_before, zero_after, zero_u = run(0.0)
+    expected_after = -torch.tensor([[[[3.0, 0.0]]], [[[0.0, 1.0]]]])
+    assert torch.equal(zero_after, expected_after)
+    assert torch.equal(zero_before - zero_after, zero_u)
+    assert zero_metrics["raw_CUE"] == pytest.approx(1.0, abs=1e-7)
+    assert zero_metrics["applied_CUE"] == pytest.approx(1.0, abs=1e-7)
+    assert zero_metrics["raw_D"] == pytest.approx(zero_metrics["applied_D"])
+    assert zero_metrics["raw_O"] == pytest.approx(zero_metrics["applied_O"])
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="PENDING_KAGGLE_VERIFICATION: CUDA required"
 )

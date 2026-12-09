@@ -1,5 +1,6 @@
 import csv
 import json
+import pytest
 
 from credit_coordination.reporting import report
 from credit_coordination.archive import export_results
@@ -104,6 +105,25 @@ def test_reporting_named_identity_e4_cells_and_cnn_depth_pairing(tmp_path):
     }
 
     def add_run(run_id, seed, config, value):
+        config = {
+            **config,
+            "experiment_config_id": f"instance-{run_id}",
+            "train_index_sha256": f"train-hash-{run_id}",
+            "validation_index_sha256": f"val-hash-{run_id}",
+            "validation_negative_labels": [seed % 10],
+            "diagnostic_probe_bank": [
+                {"sample_ids": [seed, seed + 1], "negative_labels": [0, 1]}
+            ],
+            "calibrated_threshold": 0.1 + seed / 100,
+            "experiment_config": {
+                "depths": [3, 6, 9],
+                "seeds": [seed],
+                "lr_scalings": ["fixed", "depth_scaled"],
+                "momentum": 0.9,
+                "validation_fraction": 0.1,
+                "diagnostic_probe_bank": [{"sample_ids": [seed]}],
+            },
+        }
         run = campaign / "runs" / run_id
         run.mkdir(parents=True)
         (run / "config_resolved.json").write_text(
@@ -138,25 +158,28 @@ def test_reporting_named_identity_e4_cells_and_cnn_depth_pairing(tmp_path):
                     config,
                     horizon + rho + seed / 100,
                 )
-    # Distinct source/objective/split conditions must never pool with E4.
-    changed = {
-        **baseline,
-        "objective": "different objective",
-        "source_commit": "def456",
-        "split_policy": "different split",
-    }
-    add_run("other-condition", 11, changed, 0.95)
+    # Each scientific change independently creates a different condition.
+    for name, overrides in (
+        ("objective", {"objective": "different objective"}),
+        ("source", {"source_commit": "def456"}),
+        ("split", {"split_policy": "different split"}),
+        ("width", {"width": 16}),
+    ):
+        add_run(f"other-{name}", 11, {**baseline, **overrides}, 0.95)
     # Pair CNN depth in-family while retaining the declared recipe family.
     for depth, architecture in ((3, "cnn3"), (6, "cnn6")):
         for seed in (21, 22):
             config = {
                 **baseline,
-                "method": "cnn_recipe",
+                "method": "cnn_recipe_depth_scaled",
                 "depth": depth,
                 "physical_block_count": depth,
                 "architecture": architecture,
                 "horizon": 1,
                 "spectral_rho": 0.0,
+                "lr_scaling": "depth_scaled",
+                "base_lr": 0.01,
+                "lr": 0.01 * depth,
             }
             add_run(f"depth-{depth}-{seed}", seed, config, depth + seed / 100)
 
@@ -173,9 +196,24 @@ def test_reporting_named_identity_e4_cells_and_cnn_depth_pairing(tmp_path):
         and row.get("spectral_rho") == "0.0"
         and row.get("method") == "ranking_ffa"
         and row.get("source_commit") == "abc123"
+        and row.get("width") == "8"
+        and row.get("split_policy") == "stratified-90-10"
+        and row.get("objective") == "mean-layer paired ranking"
     )
     assert e4["n_seeds"] == "2" and e4["observations_before_seed_aggregation"] == "2"
     assert float(e4["mean"]) < 99  # aggregate rows are never averaged as probes
+    assert "train_index_sha256" not in e4 and "validation_negative_labels" not in e4
+    assert "experiment_config_id" not in e4 and "calibrated_threshold" not in e4
+    assert "diagnostic_probe_bank" not in e4 and "validation_index_sha256" not in e4
+    same_cell = [
+        row
+        for row in stats
+        if row["metric"] == "CUE"
+        and row.get("method") == "ranking_ffa"
+        and row.get("horizon") == "1"
+        and row.get("spectral_rho") == "0.0"
+    ]
+    assert len({row["condition_id"] for row in same_cell}) >= 5
     assert any(row["metric"] == "candidate_cross_entropy" for row in stats)
     assert any(row["metric"] == "validation_pair_loss" for row in stats)
     assert any(
@@ -188,6 +226,7 @@ def test_reporting_named_identity_e4_cells_and_cnn_depth_pairing(tmp_path):
         row["contrast"] == "horizon_x_spectral_rho"
         and row["n_paired_seeds"] == "2"
         and row["family_id"]
+        and abs(float(row["mean_difference_in_differences"])) < 1e-12
         for row in factorial
     )
     with (out / "paired_contrasts.csv").open(newline="", encoding="utf-8") as stream:
@@ -196,3 +235,8 @@ def test_reporting_named_identity_e4_cells_and_cnn_depth_pairing(tmp_path):
         row for row in contrasts if row["axis"] == "depth" and row["n_pairs"] == "2"
     ]
     assert depth and all(row["family_id"] for row in depth)
+    assert all(
+        float(row["mean_difference"]) == pytest.approx(3.0)
+        for row in depth
+        if row["metric"] == "CUE"
+    )

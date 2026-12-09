@@ -3,6 +3,224 @@ import argparse, csv, json, zipfile, math, hashlib
 from pathlib import Path
 import numpy as np
 
+_SCIENTIFIC_GROUP_FIELDS = frozenset(
+    {
+        "protocol",
+        "dataset",
+        "method",
+        "objective",
+        "source_commit",
+        "source_version",
+        "source_revision",
+        "upstream_commit",
+        "reference_commit",
+        "method_provenance",
+        "baseline_provenance",
+        "architecture",
+        "resolved_architecture",
+        "architecture_family",
+        "model_family",
+        "arch",
+        "depth",
+        "physical_block_count",
+        "width",
+        "width_multiplier",
+        "residual_blocks",
+        "input_dim",
+        "classes",
+        "class_count",
+        "norm_placement",
+        "normalization",
+        "normalization_policy",
+        "eps",
+        "label_embedding_norm",
+        "label_embedding_norm_target",
+        "initial_goodness_target",
+        "goodness",
+        "horizon",
+        "spectral_rho",
+        "optimizer",
+        "optimizer_name",
+        "optimizer_settings",
+        "optimizer_config",
+        "lr",
+        "base_lr",
+        "learning_rate",
+        "lr_scaling",
+        "lr_scaling_policy",
+        "scheduler",
+        "momentum",
+        "weight_decay",
+        "dampening",
+        "nesterov",
+        "betas",
+        "optimizer_eps",
+        "sgr_lambda",
+        "threshold",
+        "threshold_value",
+        "threshold_policy",
+        "threshold_calibration_policy",
+        "epochs",
+        "training_steps",
+        "max_steps",
+        "steps",
+        "budget",
+        "batch_size",
+        "accumulation_steps",
+        "examples",
+        "smoke_examples",
+        "data_split",
+        "split_policy",
+        "validation_fraction",
+        "train_fraction",
+        "dataset_fraction",
+        "preprocessing",
+        "preprocessing_policy",
+        "preprocessing_version",
+        "image_size",
+        "augmentation",
+        "augment",
+        "run_matched_norm",
+        "directional_curvature",
+        "intervention_epochs",
+        "spectral_diagnostics",
+        "goodness_gram_pairs",
+        "diagnostic_per_class",
+        "diagnostic_every",
+        "validation_every",
+        "validation_epochs",
+        "diagnostic_epochs",
+        "diagnostic_balance_tolerance",
+        "candidate_chunk",
+        "strict_smoke",
+        "threshold_calibration_samples_per_class",
+        "calibration_per_class",
+        "initialization_policy",
+        "initialization_samples",
+        "label_embedding_policy",
+        "stem_width",
+        "layer_widths",
+        "block_widths",
+    }
+)
+_NESTED_CONFIG_FIELDS = (
+    "resolved_config",
+    "experiment_config",
+    "config",
+    "model_config",
+    "training_config",
+    "data_config",
+    "preprocessing_config",
+    "optimizer_config",
+    "optimizer_settings",
+)
+_SCIENTIFIC_LIST_FIELDS = frozenset(
+    {
+        "intervention_epochs",
+        "validation_epochs",
+        "diagnostic_epochs",
+        "betas",
+        "layer_widths",
+        "block_widths",
+    }
+)
+
+
+def _scientific_identity(meta):
+    """Extract only named scientific fields from resolved/nested run metadata."""
+    collected = {}
+
+    def keep_value(value, key):
+        if isinstance(value, dict):
+            result = {}
+            for child_key, child_value in value.items():
+                if child_key not in _SCIENTIFIC_GROUP_FIELDS:
+                    continue
+                kept = keep_value(child_value, child_key)
+                if kept is not None:
+                    result[child_key] = kept
+            return result
+        if isinstance(value, (list, tuple)):
+            return list(value) if key in _SCIENTIFIC_LIST_FIELDS else None
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        return None
+
+    def visit(source, *, nested=False):
+        if not isinstance(source, dict):
+            return
+        # Nested values fill omissions; effective top-level resolved fields win.
+        for key in _NESTED_CONFIG_FIELDS:
+            if key in source:
+                visit(source[key], nested=True)
+        for key, value in source.items():
+            if key not in _SCIENTIFIC_GROUP_FIELDS:
+                continue
+            value = keep_value(value, key)
+            if value is None:
+                continue
+            collected.setdefault(key, value)
+            if not nested:
+                collected[key] = value
+
+    visit(meta)
+    architecture = str(
+        collected.get(
+            "architecture",
+            collected.get("resolved_architecture", collected.get("arch", "")),
+        )
+        or ""
+    ).lower()
+    if "architecture_family" not in collected:
+        if architecture in {"cnn3", "cnn6", "cnn9", "cnn12", "ranking_cnn"}:
+            family = "ranking_cnn"
+        elif architecture in {"residual_cnn", "resnet18", "resnet56"}:
+            family = "residual_cnn" if architecture == "residual_cnn" else "resnet"
+        else:
+            family = architecture
+        if family:
+            collected["architecture_family"] = family
+    if "physical_block_count" not in collected and "depth" in collected:
+        collected["physical_block_count"] = collected["depth"]
+    return collected
+
+
+def _contrast_family(identity, axis):
+    family = dict(identity)
+    family.pop(axis, None)
+    if axis == "depth":
+        architecture = str(
+            identity.get(
+                "architecture",
+                identity.get("resolved_architecture", identity.get("arch", "")),
+            )
+        ).lower()
+        cnn_family = identity.get("architecture_family") in {
+            "cnn",
+            "ranking_cnn",
+            "residual_cnn",
+            "resnet",
+        } or architecture in {
+            "cnn3",
+            "cnn6",
+            "cnn9",
+            "cnn12",
+            "ranking_cnn",
+        }
+        if cnn_family:
+            family.pop("architecture", None)
+            family.pop("resolved_architecture", None)
+            family.pop("arch", None)
+            family.pop("depth", None)
+            family.pop("physical_block_count", None)
+            if (
+                family.get("lr_scaling", family.get("lr_scaling_policy"))
+                == "depth_scaled"
+            ):
+                family.pop("lr", None)
+                family.pop("learning_rate", None)
+    return family
+
 
 def read_rows(root, name):
     rows = []
@@ -80,38 +298,7 @@ def report(input_dir, out_dir):
     run_values = {}
 
     def base_key(meta):
-        # Keep the complete scientific configuration named. Per-seed calibrated
-        # values and diagnostic sample identifiers belong in run metadata, not
-        # in cross-seed condition identity.
-        excluded = {
-            "run_id",
-            "seed",
-            "calibrated_threshold",
-            "diagnostic_probe_bank",
-            "diagnostic_sample_ids",
-            "negative_labels",
-            "sample_ids",
-            "output_dir",
-            "out",
-            "resume",
-            "device",
-            "devices",
-            "workers",
-            "worker_id",
-            "max_hours",
-            "checkpoint_path",
-            "archive_path",
-        }
-        identity = {key: value for key, value in meta.items() if key not in excluded}
-        architecture = str(meta.get("architecture", ""))
-        identity.setdefault(
-            "architecture_family",
-            "cnn" if architecture.lower().startswith("cnn") else architecture,
-        )
-        identity.setdefault(
-            "physical_block_count",
-            meta.get("physical_block_count", meta.get("depth")),
-        )
+        identity = _scientific_identity(meta)
         encoded = json.dumps(
             identity, sort_keys=True, default=str, separators=(",", ":")
         )
@@ -305,7 +492,8 @@ def report(input_dir, out_dir):
         )
     if seed_rows:
         with (out / "seed_statistics.csv").open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=list(seed_rows[0]))
+            fields = list(dict.fromkeys(key for row in seed_rows for key in row))
+            w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             w.writeheader()
             w.writerows(seed_rows)
     contrast_axes = ("depth", "horizon", "spectral_rho")
@@ -317,13 +505,7 @@ def report(input_dir, out_dir):
             if axis not in identity:
                 continue
             axis_value = identity[axis]
-            family_identity = dict(identity)
-            family_identity.pop(axis, None)
-            if axis == "depth":
-                # Compare CNN depths inside a single declared CNN recipe family.
-                if identity.get("architecture_family") == "cnn":
-                    family_identity.pop("architecture", None)
-                    family_identity.pop("physical_block_count", None)
+            family_identity = _contrast_family(identity, axis)
             family = json.dumps(family_identity, sort_keys=True, default=str)
             bucket = paired.setdefault((axis, family, condition, metric), {})
             for seed, value, _count in per_run.values():
@@ -369,8 +551,7 @@ def report(input_dir, out_dir):
         identity = json.loads(identity_json)
         if "horizon" not in identity or "spectral_rho" not in identity:
             continue
-        family_identity = dict(identity)
-        family_identity.pop("horizon", None)
+        family_identity = _contrast_family(identity, "horizon")
         family_identity.pop("spectral_rho", None)
         family = json.dumps(family_identity, sort_keys=True, default=str)
         factor = (identity["horizon"], identity["spectral_rho"])

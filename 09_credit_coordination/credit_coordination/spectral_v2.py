@@ -134,15 +134,17 @@ def spectral_optimizer_step(
 
     raw_deltas = [parameter.detach() - old for parameter, old in zip(owned, before)]
     delta_by_id = {id(parameter): delta for parameter, delta in zip(owned, raw_deltas)}
-    applied_delta_by_id = {
-        id(parameter): parameter.detach() - old for parameter, old in zip(owned, before)
-    }
     if rho > 0:
         for index in conv_indices:
             parameter = owned[index]
             parameter.copy_(
                 before[index] + transform_update(raw_deltas[index], rho=rho)
             )
+    # Measure the applied update only after the spectral writeback. This captures
+    # both the transformed direction and any rounding in the stored parameter.
+    applied_delta_by_id = {
+        id(parameter): parameter.detach() - old for parameter, old in zip(owned, before)
+    }
 
     # Concatenated-vector reductions are evaluated without materializing the
     # vector and include all block-owned trainable tensors (including stems).

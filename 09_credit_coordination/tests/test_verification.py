@@ -116,6 +116,27 @@ def test_goodness_gram_matches_exact_rank_deficient_and_zero_references(monkeypa
     assert zero["full_condition_status"] == "rank_deficient"
 
 
+def test_goodness_gram_condition_numbers_distinguish_full_and_positive_spectrum():
+    p = torch.zeros(2, dtype=torch.float64, requires_grad=True)
+    full = goodness_gram(torch.stack((2 * p[0], p[1])), [p], reference_fp64=True)
+    assert full["rank"] == 2 and full["full_condition_status"] == "finite"
+    assert full["condition_number"] == pytest.approx(4.0)
+    assert full["positive_spectrum_condition_number"] == pytest.approx(4.0)
+
+    rank_deficient = goodness_gram(
+        torch.stack((2 * p[0], p[1], 0 * p[0])), [p], reference_fp64=True
+    )
+    assert rank_deficient["rank"] == 2
+    assert rank_deficient["full_condition_status"] == "rank_deficient"
+    assert math.isinf(rank_deficient["condition_number"])
+    assert rank_deficient["positive_spectrum_condition_number"] == pytest.approx(4.0)
+
+    zero = goodness_gram((p.sum() * 0).expand(2), [p], reference_fp64=True)
+    assert zero["rank"] == 0 and zero["full_condition_status"] == "rank_deficient"
+    assert math.isinf(zero["condition_number"])
+    assert zero["positive_spectrum_condition_number"] is None
+
+
 def test_diagnostics_do_not_change_mode_parameters_or_rng():
     torch.manual_seed(71)
     model = TheoryResidualMLP(2, 6, input_dim=12, classes=3).double().train()
