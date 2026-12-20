@@ -1,0 +1,47 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION v1 / G1b: Adam LR grid for the G4 geometry study.",
+  "methods": [
+    "direct_ffa",
+    "ranking_ffa"
+  ],
+  "depths": [
+    16,
+    64
+  ],
+  "seeds": [
+    0
+  ],
+  "epochs": 10,
+  "optimizers": [
+    "Adam"
+  ],
+  "lr": 0.001,
+  "lr_grid": [
+    0.0001,
+    0.0003,
+    0.001,
+    0.003,
+    0.01
+  ],
+  "diagnostic_epochs": [
+    0,
+    10
+  ],
+  "validation_epochs": [
+    0,
+    5,
+    10
+  ],
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 0
+}

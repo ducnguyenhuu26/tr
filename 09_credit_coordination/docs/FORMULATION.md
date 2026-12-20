@@ -1,0 +1,338 @@
+# Credit Coordination in Deep Local Learning — Frozen Formulation v1
+
+**Paper title (frozen 2026-12-20):** *Where Does Local Credit Go? Coordination versus
+Objective Mismatch in Deep Forward-Forward Networks*
+
+Status: **FROZEN v1.1 (2026-12-20; v1 2026-12-19)** for the IJCAI 2027 submission. Changing anything in
+§1–§6 requires a version bump and a note in §10. Experiments (§7, `GPU_EXPERIMENTS.md`)
+may only add runs that this document already names.
+
+Source of truth for the mathematics: this file. Source of truth for the numbers:
+`credit_coordination/balance.py`, `diagnostics.py`, `interventions.py` (tests in `tests/`).
+
+---
+
+## 1. Problem statement
+
+**Question.** Fix a local learning rule (Forward-Forward with squared-norm goodness).
+At a given network state, the full task gradient tells us how much first-order
+descent is *available* at given block-wise update norms. **What fraction of it does
+the local rule realize, how does that fraction depend on depth, and which geometric
+mechanism controls it?**
+
+**Scope (in).** Instantaneous, same-state, same-batch first-order quantities and
+their finite-step consequences; their trajectories during training; fixed-width
+residual architectures where a common coordinate system exists (Assumption 1).
+
+**Scope (out).** Generalization; global convergence; cross-entropy BP accuracy gaps
+(the reference objective is the aggregate goodness surrogate `T`, §2.3, and the
+gap CE-BP ↔ goodness-BP is reported only as context); non-residual CNNs for
+mechanistic claims (they get D/Ω/CUE only, §6).
+
+**Thesis (v1).**
+1. *Utilization is distinct from signal diversity*: a network can have large
+   effective learning capacity (ELC) and well-conditioned local goodness Grams while
+   its local rule realizes a vanishing fraction of available descent.
+2. *The inverse-depth worst case requires conflicting layers.* In homogeneous
+   geometry the order `Θ(1/L)` is attained, but every attaining profile we know
+   (circle, tent) contains layers whose local direction opposes the task direction.
+3. *In the conflict-free regime that trained networks occupy, two channels can carry
+   the deficit*: metric variation (`𝒱 < 0`, Theorem 4 / Corollary 2) and objective
+   mismatch (`𝒳`, the per-example reweighting `∇ℓ(m_j)` vs `∇ℓ(m̄)`). Which one
+   carries the **depth trend** is an empirical question decided by H3 vs H4
+   (`CUE_direct`, §7). The CPU pilot points to mismatch (§8); the paper's thesis
+   is written after G2, from the pre-registered rule, not before.
+
+Thesis items 2–3 replace the draft's sentence "even in the absence of adverse
+gradient directions" (draft l.54) and "distinguishes cancellation from conflicting
+gradients" (draft l.343), which the circle construction contradicts (§5, C7).
+
+---
+
+## 2. Setting
+
+### 2.1 Network
+Batch of `n` positive–negative pairs, `N = 2n` examples; `h_j ∈ R^{Nd}` stacks the
+batch at layer `j`. Depth-`L` scaled residual network
+
+    h_j = h_{j-1} + L^{-1} f_j(h_{j-1}; w_j),   j ∈ [L],                        (1)
+
+primary block `f_j(h) = GELU(LN(W_j h))` (affine-free LN, no bias), fixed width `d`.
+Input stem and label embedding are **fixed** (not trained) and excluded from blocks;
+the label enters additively (`h_0 = stem(x) + E y`), embedding rows normalized to 1,
+stem rescaled once so that mean initial goodness equals `d` (`initial_goodness_target`).
+
+### 2.2 Goodness, margins, local objectives
+`G_{j,i}^± = ‖h_{j,i}^±‖²`, margins `m_{j,i} = G^+_{j,i} − G^-_{j,i}`, negatives drawn
+uniformly from the wrong labels.
+
+- Ranking FFA (primary): `ℒ_j = ℓ(m_j)`, `ℓ(m) = (2/n) Σ_i log(1 + e^{−m_i/2})`.
+- Threshold FFA (secondary): `ℒ_j = n^{-1} Σ_i [softplus(θ − G^+_{j,i}) + softplus(G^-_{j,i} − θ)]`,
+  `θ` = mean initial goodness on a fixed *training* calibration batch.
+- **Direct-credit (collaborative) FFA** (v1.1, code key `direct_ffa`):
+  `ℒ_j^{DC} = L · ℓ( L^{-1}(m_j + sg[Σ_{k≠j} m_k]) )`, block inputs detached.
+  Its gradient is *exactly* the direct credit, `g_j = d_j`, so `e_j = 0`, `𝒳 = 0` and
+  `CUE = CUE_direct` by construction (test `test_direct_ffa_gradient_is_exactly_direct_credit`).
+  It is forward-only: block `j` needs its own margin and one broadcast scalar per
+  example, `ℓ'(m̄)`. **Attribution:** this is the all-layer variant of Collaborative
+  Forward-Forward (Lorberbom et al. 2023, arXiv 2305.12393, eqs. 6–8, `γ = Σ_{t≠i}`)
+  instantiated with the ranking objective. We do **not** claim it as a new algorithm;
+  we use it as the 𝒳-ablating intervention and explain its effect through P1. The
+  repo's native `layer_collab` baseline is the prefix variant (`γ_{<i}`), which removes
+  only part of the mismatch.
+
+Gradient isolation: block `j` is updated with `g_j = ∇_{w_j} ℒ_j` computed with
+`h_{j-1}` detached.
+
+### 2.3 Reference (task) objective
+    T(w) = ℓ(m̄),   m̄ = L^{-1} Σ_j m_j.                                        (2)
+
+`T` is the differentiable surrogate of mean-goodness inference. `b_j = ∇_{w_j} T`;
+"aggregate BP" trains all blocks on `T`. `T ≠ L^{-1}Σ_j ℒ_j` in general; the
+difference is *objective mismatch* (`e_j`, `𝒳`).
+
+### 2.4 Time
+Simultaneous flow `ẇ_j = −g_j`; `τ = t/L` absorbs the residual scaling.
+
+---
+
+## 3. Notation (v1 — resolves collisions in the draft)
+
+| Symbol | Meaning | Draft symbol |
+|---|---|---|
+| `n` | pairs per batch | `B` (collided) |
+| `A_j = D_h f_j`, `K_j = D_w f_j` | input / parameter Jacobians | `A_j`, `B_j` (collided with 𝓑) |
+| `P_j = (I + A_j/L)···(I + A_1/L)` | forward transport | same |
+| `Φ_j = P_j^{-1} K_j`, `M_j = Φ_j Φ_jᵀ ⪰ 0` | effective parameter map, learning metric | same |
+| `r_j = ∇_{h_j} ℒ_j`, `r*_j = (D_{h_j} m_j)ᵀ ∇ℓ(m̄)` | local / direct task covector | same |
+| `a_j = P_jᵀ r*_j`, `e_j = P_jᵀ (r_j − r*_j)` | pulled-back credit, mismatch | same |
+| `S_j = L^{-1} Σ_{k≥j} a_k`, `S_{L+1}=0` | suffix (accumulated) credit = discrete costate | same |
+| `p_j = L b_j = Φ_jᵀ S_j`, `d_j = L^{-1} Φ_jᵀ a_j` | scaled task gradient, direct credit | same |
+| `𝒟_L = L Σ_j b_jᵀ g_j` | task dissipation of the local flow | same |
+| `Ω_L = L Σ_j ‖b_j‖‖g_j‖` | matched-norm oracle budget | `𝒪_L` (collided with big-O) |
+| `CUE_L = 𝒟_L / Ω_L ∈ [−1,1]` | credit utilization efficiency | same |
+| `c_j = cos(p_j, g_j)` | per-layer alignment | new |
+
+`S_j` is the discrete adjoint/costate of optimal-control views of deep learning
+(Li et al. 2018; Sander et al. 2022); the paper must say so.
+
+---
+
+## 4. Measured quantities (exactly what the code reports)
+
+All computed in float64 reductions on a fixed class-stratified validation probe,
+eval mode, from three autograd evaluations (task gradient, isolated local gradient,
+direct-residual gradient). No transport inverse is formed.
+
+| Report key | Definition | Code |
+|---|---|---|
+| `D`, `O`, `CUE` | `Σ pᵀg`, `Σ‖p‖‖g‖`, ratio | `balance_from_gradients` |
+| `B`, `Q`, `V`, `X` | `½‖p_1‖²`, `½Σ‖d_j‖²`, `½Σ_{j≥2}(‖p_j‖² − ‖p_{j−1}−d_{j−1}‖²)`, `Σ p_jᵀ(g_j − d_j)` | same |
+| `*_over_O` | each term divided by `O` (sums to CUE) | runners |
+| `CUE_direct` | `(B+Q+V) / Σ‖p_j‖‖d_j‖` — CUE with local residual replaced by the task residual (`e=0` counterfactual) | v1 addition |
+| `mismatch_norm_ratio` | `‖g−d‖ / ‖g‖` (stacked) | v1 addition |
+| `layer_cos_min`, `frac_layers_negative_cos` | conflict summary of `c_j` | v1 addition |
+| `preconditioned_CUE` | CUE of `g ⊘ (√v̂ + ε)` (Adam second moment, no momentum) | v1 addition |
+| `ELC`, `ELC_per_layer` | `Σ_j (erank(Γ_j) − 1)`, uncentered sample Gram | `effective_rank` |
+| matched steps | `T(w−αg)`, `T(w−αu)` (oracle), random/scalar controls, curvatures | `evaluate_matched_steps` |
+
+**Reporting rule (adopted from Hao et al. 2026).** CUE is an aggregate weighted
+cosine; it must always be reported together with the per-layer distribution
+(`layer_cos_min`, median, `frac_layers_negative_cos`) and a reference-validity
+check `min_j ‖p_j‖ / max_j ‖p_j‖` (flag if `< 1e-6` or `‖p_j‖` at float floor).
+
+---
+
+## 5. Results and their status
+
+| ID | Statement | Status | Evidence |
+|---|---|---|---|
+| **P1** (draft Thm 1) | `𝒟 = 𝓑 + 𝒬 + 𝒱 + 𝒳` with `𝓑 = ½‖S_1‖²_{M_1}`, `𝒬 = (2L²)^{-1}Σ‖a_j‖²_{M_j}`, `𝒱 = ½Σ_{j≥2} S_jᵀ(M_j − M_{j−1})S_j`, `𝒳 = L^{-1}Σ S_jᵀM_j e_j`; parameter-space form (10). | Proved (polarization + telescoping). **Rename to Proposition / "balance identity"**; the content is the interpretation in transported coordinates. | V1, V2, dense transport: errors ≤ 1e-15. |
+| **T2** (draft Thm 2) | Continuous-depth limit of P1; `𝒬 = O(1/L)`. | Proved under Assumption 2. Must discuss that i.i.d.-initialized ResNets need not satisfy A2 (Sander et al. 2022; Feng & Lu 2026). | V3 quadrature. Empirically `Q/O` falls ≈ `1/L` (C3). |
+| **T3** (draft Thm 3) | Circle family: `ELC = 3L/5`, `H_j = 4L^{-2} I`, `CUE = L sin²(π/2L) → π²/(4L)`. | Proved. **Correction:** layer cosines reach `−cos(2π/L) → −1` (measured −0.71, −0.92, −0.98 at L = 8, 16, 32); the family is *not* conflict-free. | V1; `test_circle_construction_contains_conflicting_layers`; C7. |
+| **T3-stab** | CUE·L of perturbed circles stays in `[2.2, 3.0]` for relative weight perturbation ≤ 0.2, `L ∈ {4,…,64}`. | Numerical (open-set evidence), to be stated as a remark. | C2. |
+| **C1** (draft Cor 1) | Homogeneous geometry, `e = 0`: `CUE ≥ (1/2L)·√(2L/(L+1)) ≥ 1/(2L)`. | Proved (draft proof with the sharper `Σ_j‖S_j‖² ≤ E(L+1)/(2L)`). **Code V3 asserted `≥ 1/(L+1)`**, stronger and unproved — now labeled as a checked conjecture only. | C1: no violation of either. |
+| **P-tent** (new) | Tent profile (even `L = 2m`): `a_j = −m/(m+1)·v` for `j ≤ m`, `a_j = v` after. `CUE = 2(L+1)/(L²+2L+2) ~ 2/L`. | Proved by direct calculation (minimize `N(α) = c − αm + α²c`, `c = (m+1)/2`, at `α = m/(m+1)`). Smaller than the circle. Half the layers have `c_j = −1`. | C1 adversarial search matches it to 5 digits for L = 4, 8; C7. |
+| **Conj-A** | Homogeneous class infimum equals the tent value (`L·CUE → 2`). | Conjecture. | C1: adversarial `L·min CUE` = 1.20, 1.54, 1.76, 1.88, 1.94, 1.97 for L = 2…64. |
+| **Conj-B** | Conflict-free homogeneous profiles (`c_j ≥ 0` ∀j) satisfy `CUE ≥ c·L^{−1/2}`; the `1/L` order needs conflicting layers. | Conjecture (most valuable open theory item; a proof would sharpen Thesis 2). | C7 (full run): constrained minimum gives `√L·CUE` = 0.97, 0.91, 0.88, 0.94, 1.15 at L = 4, 8, 16, 32, 64 (while `L·CUE` = 1.9 → 9.2), i.e. `≈ L^{-1/2}`; local optimizer, so these are upper bounds on the infimum. |
+| **T4** (draft Thm 4) | Universal descent over smooth profiles iff `M′ ⪰ 0` (`e = 0`). | Proved. | — |
+| **Cor2** | Constant-rank rotating range: no positive scalar schedule restores universal descent. | Proved. Add: `rank M_j ≤ p_j < Nd` whenever `n > d/2`, so rank-deficient, rotating metrics are the *generic* minibatch regime. Add a remark that a non-scalar preconditioner (Adam) is outside the corollary (tested in G4). | — |
+| **F15** (draft eq. 15) | Finite-step gap bound and quadratic ratio `CUE² κ_u/κ_g`. | Proved. | C4: small-step ratio = CUE (median error 2e-4); at training LR the quadratic ratio predicts 0.948 vs measured 0.945. |
+
+---
+
+## 6. Assumption scope per architecture (what may be interpreted)
+
+| Architecture | Assumption 1 | Report | Interpret B/Q/V/X? |
+|---|---|---|---|
+| `TheoryResidualMLP` (primary) | yes (`‖A_j‖ < L`, fixed width) | all | **yes** |
+| `residual_cnn` (fixed channels, `x + GELU(LN(conv x))/L`) | yes | all | **yes** |
+| ResNet18/56 (stride, channel change, BN) | no across stages | D, Ω, CUE, per-layer cos | no — "parameter-space accounting" only |
+| CNN3/6/9/12 (plain) | no | D, Ω, CUE, per-layer cos | no |
+| grouped horizons | identity not defined for grouped `g` | D, Ω, CUE | no |
+
+Earlier experiment profiles E4 (spectral, CNN3), E5 (grouped CNN12), E7 (CNN3 oracle)
+overlap Wu et al. (2026) Tables 1/3 and fall outside Assumption 1; they are **not**
+part of the v1 paper and may appear only in an appendix as replication.
+
+---
+
+## 7. Hypotheses, operationalization and decision rules (pre-registered)
+
+Primary testbed: CIFAR-10, `TheoryResidualMLP`, width 128, batch 128, SGD with LR
+selected per method@depth by the G1 grid (best final-epoch validation accuracy; grid
+must not select an edge). Five seeds for confirmatory items; seed is the unit of
+analysis; 95% intervals are t-intervals over seeds (bootstrap only with ≥ 10 seeds).
+The official test split is opened once, after §7 analyses are frozen.
+
+| H | Claim | Measured as | Supports if | Refutes / revises if |
+|---|---|---|---|---|
+| **H1** depth | Utilization falls with depth during training (not at init). | Slope `γ` of `log CUE_ep` on `log L` (ranking FFA, epochs 10 and 50), and the same at epoch 0. | `γ_ep50 < 0` with 95% CI excluding 0 **and** `γ_ep0 ≥ γ_ep50`. | CI of `γ_ep50` includes 0 → drop depth-scaling claim, keep T3 as worst-case only. |
+| **H2** first order | CUE governs matched-norm descent. | (a) small-step ratio `ΔT_local/ΔT_oracle` vs CUE at multiplier 1e-2; (b) Spearman ρ between CUE and the ratio at the training LR across depth×epoch×seed. | (a) median abs error < 1e-2; (b) ρ ≥ 0.6. | (a) fails → implementation bug, stop; 0.3 ≤ ρ < 0.6 → report as 'moderately predictive', state validity radius from F15; ρ < 0.3 → restrict claims to infinitesimal steps. |
+| **H3** geometry | The *depth trend* of the deficit is carried by coordination (`𝒱 < 0`), not only by mismatch; scalar per-block LR schedules do not remove it. | Slope of `log CUE_direct` on `log L` (`γ_direct`); `V/O`; G4: CUE across {uniform, increasing, decreasing} × {SGD, Adam}; `preconditioned_CUE`. | `γ_direct < 0` with CI excluding 0, `V/O < 0` at every depth, schedule effects smaller than the 16 → 64 depth effect. | `γ_direct` CI includes 0 while `γ < 0` → **the depth decay is objective mismatch**; Thesis 3 becomes "trained FFA is coordination-efficient; depth costs come from local reweighting", theory T3/T4 stay as worst-case/mechanism results. |
+| **H4** mismatch | Objective mismatch and coordination are separable; threshold FFA loses mostly to mismatch. | `CUE` vs `CUE_direct`, `mismatch_norm_ratio` (ranking vs threshold). | `CUE_direct(threshold) ≈ CUE_direct(ranking)` while `CUE(threshold) ≪ CUE(ranking)`. | — (descriptive). |
+| **H5** diversity ≠ utilization | ELC and CUE dissociate across depth. | Total ELC vs CUE across `L` at fixed epoch. | ELC increases while CUE decreases with `L`. | Both move together → weaken Thesis 1 to the constructive T3 only. |
+| **H6** (exploratory) | Early CUE / `V/O` predicts the final gap to aggregate BP. | Rank correlation across depth×seed. | Reported, not claimed. | — |
+
+**Freeze gate.** The architecture/protocol is frozen when (i) tests and V1–V3 pass,
+(ii) the CPU pilot reproduces H2(a), and (iii) the G1 grid selects no edge LR.
+(i)–(ii) are satisfied on CPU (§8); (iii) is the first GPU step.
+
+---
+
+## 8. CPU pilot (sklearn digits, 8×8, 10 classes) — methodology check only
+
+Script: `scripts/cpu_methodology_check.py`; output: `results/cpu_methodology_check/`.
+Not paper evidence (tiny dataset, short training); it verifies that every measurement
+in §4 behaves as the theory predicts and that the hypotheses are testable.
+
+Quick-run findings (width 64, 10 epochs, 2 seeds; full-run numbers in
+`results/cpu_methodology_check/` supersede these):
+
+- **Init vs training (H1) — full run (L = 2…32, 3 seeds, 30 epochs).** Slope of
+  `log CUE` on `log L` (ranking FFA): `γ = +0.009` at init, `+0.026` at epoch 1,
+  `−0.21 ± 0.10` at epoch 15, `−0.24 ± 0.06` at epoch 30. CUE = 0.94 / 0.81 / 0.62 /
+  0.53 / 0.52 at L = 2 / 4 / 8 / 16 / 32: the decay **plateaus** after L = 16, so G2
+  must report a plateau fit next to the power law. Far from `1/L`.
+- **γ vs γ_direct.** `γ_direct = −0.033 ± 0.02` at epoch 30 (aggregate-BP states:
+  `γ = −0.18`, `γ_direct = −0.017`). About 85 % of the depth trend is mismatch.
+- **Mechanism (H3 vs H4) — full run, 30 epochs, 3 seeds, LR grid.** Ranking FFA,
+  L = 4 → 16, at each LR: `CUE` 0.87–0.93 → 0.58–0.69, but `CUE_direct` only
+  0.96–0.99 → 0.92–0.93, while `mismatch_norm_ratio` grows 0.33–0.49 → 0.76–0.87.
+  `V/O` is strongly negative everywhere (−0.6 … −1.4) and is offset by a large `B/O`.
+  **On digits the depth decay of CUE is mostly objective mismatch, not coordination**
+  — the opposite of the draft's emphasis. This is why H3 is now decided by
+  `γ_direct` and why G2 must be run before the thesis sentence is written.
+- **Threshold FFA (H4)** — the cleanest result: `CUE ≈ 0.004–0.011` at every LR and
+  depth, `CUE_direct ≈ 0.85–0.93`, `mismatch_norm_ratio = 1.000`, median layer cosine
+  ≈ 0, 30–75 % of layers negative. The threshold local direction is essentially
+  orthogonal to the task direction; its coordination, if it followed direct credit,
+  would be as good as ranking's.
+- **LR dependence.** CUE moves with LR as much as with depth (aggregate-BP state at
+  L = 16: 0.83 at lr 0.1 → 0.44 at lr 10). Cross-depth CUE comparisons are therefore
+  valid only at per-depth selected LR (G1).
+- **Conflict-free regime.** `frac_layers_negative_cos = 0` and min layer cosine
+  ≈ 0.41 in every trained ranking network — the regime of Conj-B, not of T3/tent.
+- **H2 — full run (60 states per method).** Ranking: at step multiplier 1e-2 the
+  ratio equals CUE (median error 6e-4, Spearman 0.90) — H2(a) passes. At the training
+  LR, Spearman(CUE, ratio) = **0.53**, below the pre-registered 0.6 (quick run: 0.66);
+  quadratic prediction error 0.10; at 10× it fails (ρ = −0.38). Threshold: exact only at
+  1e-4 (error 6e-3); curvature `κ` is 10⁷–10⁸, so first order is useless beyond
+  infinitesimal steps. **Pre-registered consequence:** H2(b) is the claim most at
+  risk; the paper must present CUE as an instantaneous efficiency with a measured
+  validity radius, not as a predictor of training-step progress, unless G3 gives ρ ≥ 0.6.
+- **H4.** Threshold-FFA CUE ≈ 0.05–0.12 at every depth; to be decomposed with
+  `CUE_direct` (added in v1).
+- **H5.** At epoch 10, ELC/layer grows with L (1.4 → 3.1) while CUE falls (0.91 → 0.57).
+- **Fairness.** Even on the widened grid the best LR at L = 16 is the top value
+  (10) for ranking FFA and aggregate BP (block gradients scale as `1/L`); the GPU
+  grid reaches 30 and edge selection blocks the campaign (`scripts/select_lr.py`). Aggregate-BP and FFA reached similar accuracy on digits,
+  so accuracy is a context variable, not the outcome.
+- **Schedules and Adam (H3, L = 16, 30 epochs, 3 seeds).** CUE: SGD increasing
+  0.47 ± 0.06, uniform 0.53 ± 0.05, decreasing 0.56 ± 0.05; Adam 0.55 ± 0.12 raw,
+  0.66 preconditioned. The schedule range (≈ 0.09) is a third of the depth effect
+  L = 4 → 16 (≈ 0.28), and accuracy is unchanged (0.94). Schedules move `V/O`
+  (−0.22 … −0.46) far more than CUE — consistent with Cor. 2.
+
+- **C8 — direct-credit (collaborative) arm, full run** (`results/c8_direct_credit/`;
+  L = 2…32, 5 seeds, 30 epochs, LR selected per method@depth on {0.3, 1, 3, 10, 30}).
+  CUE at epoch 30, ranking / direct / (local rule at aggregate-BP states):
+
+  | L | ranking | direct | agg-BP state |
+  |---|---|---|---|
+  | 2 | 0.929 | 0.944 | 0.819 |
+  | 4 | 0.791 | 0.895 | 0.555 |
+  | 8 | 0.620 | 0.865 | 0.442 |
+  | 16 | 0.527 | 0.851 | 0.431 |
+  | 32 | 0.511 | 0.830 | 0.384 |
+
+  - Slopes (mean ± sd over 5 seeds): ranking `γ = −0.233 ± 0.047`; direct
+    `γ = γ_direct = −0.045 ± 0.020` (CI excludes 0); all arms `γ ≈ +0.008` at init.
+  - Direct removes **75–81 %** of ranking's depth loss at every L ≥ 4. 𝒳 ≈ 1e-8
+    (exactly zero up to float error), `mismatch_norm_ratio` < 1e-6.
+  - The residual is coordination: for direct, `V/O` = −0.21 / −0.40 / −0.55 / −0.70 /
+    −0.93, negative at every depth and growing with L. Both channels are present:
+    mismatch carries most of the trend, coordination the rest (H3 passes, weakly).
+  - `frac_layers_negative_cos = 0` for every arm and depth (conflict-free regime).
+    Min layer cosine: direct 0.68–0.92; ranking 0.18–0.92.
+  - Accuracy is identical across arms (0.955–0.963), so digits cannot discriminate
+    accuracy. ELC/layer for direct stays flat (0.95–1.10 for L ≥ 4) while ranking
+    grows to 1.33.
+  - H2 on C8 states (n = 150 per multiplier): at 1e-2, ρ = 0.83 and median error
+    0.002 (H2(a) passes). At the training LR, ρ = 0.11; at 10×, −0.22. **By the
+    pre-registered rule (ρ < 0.3), H2 claims are restricted to small steps.** The
+    paper presents CUE as an instantaneous efficiency with a measured validity
+    radius. G3 can still overturn this on CIFAR-10.
+  - **LR scaling.** For every arm the selected LR grows roughly ∝ L (direct: 1, 1,
+    3, 10, 30 for L = 2…32), and L = 32 selects the top edge (30). Block gradients
+    scale as 1/L under the residual 1/L scaling. → v1.1 extends the G1 grid to 100
+    so that L = 64 is not edge-selected. Above the optimum, accuracy is flat: on
+    the direct arm, lr ≥ 3 is within 0.5 pt of best at every L ≥ 8. Tuning is cheap.
+
+**Methods lock v1.1 (2026-12-20).** The arm set is final:
+1. ranking FFA (primary local rule);
+2. direct-credit / all-layer collaborative FFA (𝒳 = 0 intervention, after Lorberbom et al.);
+3. threshold FFA (H4);
+4. aggregate goodness-BP (reference).
+
+No further algorithmic changes. The only v1.1 changes are the G1 grid extension (adds
+lr = 100) and the H2 scope statement above. The thesis sentence, pending G2, is:
+*"Trained FF loses credit with depth mainly through objective mismatch, which
+collaboration removes; the remainder is coordination (𝒱 < 0), which no scalar
+schedule repairs."* If G2 contradicts it, the H3/H4 decision rule applies unchanged.
+
+**Freeze status (2026-12-19).** Gates (i) and (ii) of §7 pass on CPU (69 tests pass,
+2 CUDA-only skipped; V1–V3 pass with the proved bound). Gate (iii) is the first GPU
+step. The architecture, metrics, hypotheses and decision rules above are frozen; the
+*thesis sentence* for Thesis 3 is deliberately conditional on the H3/H4 rule.
+
+---
+
+## 9. Threats to validity (to state in the paper)
+
+1. The reference is goodness-BP (`T`), not CE-BP; context table reports both.
+2. Fixed random stem/label embedding: accuracy is low in absolute terms; mechanistic
+   quantities do not depend on stem training (ablation: none in v1).
+3. CUE is first order; F15 and G3 bound how far it extrapolates.
+4. Diagnostics use a fixed validation probe in eval mode (no BN in the v1 testbeds).
+5. Aggregate cosines can mislead (Hao et al. 2026): per-layer reporting is mandatory.
+6. Label overlay in CNNs injects the label into a few pixels; only `residual_cnn`
+   is used mechanistically, and only as external validity.
+
+## 10. Related work the paper must position against (gap found in review)
+
+Lorberbom et al. 2023 (Collaborative FF — our 𝒳 = 0 arm); Beigzad 2025
+(arXiv 2512.17531, collaborative FF variants); Wu, Delrocq, Gerstner, Bellec 2026
+(arXiv 2601.21683, local–global gradient equivalence in local SSL);
+Wu et al. 2026 (*Price of Locality*, v2 16 Dec 2026); Hao, Wan, Zhai 2026
+(arXiv 2606.21126, cosine reporting failures); Yousefiramandi 2026 (2605.06240,
+cumulative-goodness free-riding); Giannitrapani 2026 (2607.12501, goodness gauge);
+Mono-Forward (2501.09238, objective–locality decomposition); Rubbi et al. 2026
+(2612.09117); Sun et al. ICLR 2025 (DeeperForward); Li et al. 2018 (MSA/PMP costate);
+Sander et al. 2022 and Feng & Lu 2026 (depth limits); Wang et al. ICLR 2021 (InfoPro);
+Refinetti et al. 2021 (alignment dynamics).
+
+## 11. Change log
+- v1 (2026-12-19): notation fixes (§3); added CUE_direct, mismatch ratio, conflict
+  summary, preconditioned CUE; tent profile and Conj-A/B; corrected T3 narrative;
+  scoped architectures (§6); pre-registered H1–H6; demoted E4/E5/E7.

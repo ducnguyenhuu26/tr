@@ -1,0 +1,52 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION v1.1 / G1: LR fairness grid. Select best final validation accuracy per method@depth; extend the grid if the best value is at an edge. CPU C8 pilot: selected LR grows ~ L and L=32 selects 30, so the grid reaches 100 for L=64.",
+  "methods": [
+    "ranking_ffa",
+    "direct_ffa",
+    "threshold_ffa",
+    "aggregate_bp"
+  ],
+  "depths": [
+    4,
+    8,
+    16,
+    32,
+    64
+  ],
+  "seeds": [
+    0
+  ],
+  "epochs": 10,
+  "lr": 1.0,
+  "lr_grid": [
+    0.03,
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0,
+    100.0
+  ],
+  "diagnostic_epochs": [
+    0,
+    10
+  ],
+  "validation_epochs": [
+    0,
+    5,
+    10
+  ],
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 0
+}

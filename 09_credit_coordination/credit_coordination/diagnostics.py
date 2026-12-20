@@ -4,7 +4,7 @@ import json
 from typing import Sequence
 import torch
 from .balance import balance_from_gradients
-from .objectives import pair_loss, pair_residual, threshold_loss
+from .objectives import direct_credit_loss, pair_loss, pair_residual, threshold_loss
 
 
 def effective_rank(signals: torch.Tensor, *, reference_fp64: bool = False) -> dict:
@@ -204,6 +204,8 @@ def aggregate_diagnostics(
                 loss = threshold_loss(
                     model.goodness(hpl[j]), model.goodness(hnl[j]), threshold
                 )
+            elif local_kind == "direct":
+                loss = direct_credit_loss(ml)
             else:
                 raise ValueError(f"unknown local objective {local_kind}")
             # Signal diversity uses independent activation covectors, not parameter gradients.
@@ -561,3 +563,46 @@ def grouped_cnn_diagnostics(
         }
     finally:
         model.train(was_training)
+
+
+def preconditioned_cue(block_params, g, b, optimizer) -> dict:
+    """CUE of the optimizer-applied local direction against the task gradient.
+
+    For Adam the direction is g / (sqrt(v_hat) + eps) per parameter (first-moment
+    momentum is deliberately excluded so the statistic stays a same-state,
+    same-batch quantity). For SGD the direction is the raw local gradient, so the
+    value equals the raw CUE. Returns D, O, CUE in float64.
+    """
+    D = 0.0
+    O = 0.0
+    kind = "raw"
+    for params, gj, bj in zip(block_params, g, b):
+        directions = []
+        for parameter, grad in zip(params, gj):
+            state = optimizer.state.get(parameter, {})
+            group = next(
+                group
+                for group in optimizer.param_groups
+                if any(parameter is q for q in group["params"])
+            )
+            if "exp_avg_sq" in state and float(state.get("step", 0)) > 0:
+                beta2 = group["betas"][1]
+                bias = 1 - beta2 ** float(state["step"])
+                vhat = state["exp_avg_sq"].to(torch.float64) / bias
+                directions.append(grad.to(torch.float64) / (vhat.sqrt() + group["eps"]))
+                kind = "adam_second_moment"
+            else:
+                directions.append(grad.to(torch.float64))
+        dot = sum(
+            float((u.to(torch.float64) * v).sum()) for u, v in zip(bj, directions)
+        )
+        nb = math.sqrt(sum(float(u.to(torch.float64).square().sum()) for u in bj))
+        nd = math.sqrt(sum(float(v.square().sum()) for v in directions))
+        D += dot
+        O += nb * nd
+    return {
+        "preconditioned_D": D,
+        "preconditioned_O": O,
+        "preconditioned_CUE": D / O if O > 0 else None,
+        "preconditioner": kind,
+    }

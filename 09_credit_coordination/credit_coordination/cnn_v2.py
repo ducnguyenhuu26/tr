@@ -3,7 +3,7 @@
 from __future__ import annotations
 import torch
 from torch import nn
-from .objectives import pair_loss, threshold_loss
+from .objectives import direct_credit_loss, pair_loss, threshold_loss
 
 _LAYOUTS = {
     "cnn3": ([32, 64, 128], {1, 2}),
@@ -200,7 +200,12 @@ class RankingCNN(nn.Module):
         return params
 
     def losses(self, x, y, neg, method="ranking_ffa", horizon=1, threshold=2.0):
-        if method not in ("ranking_ffa", "threshold_ffa", "aggregate_bp"):
+        if method not in (
+            "ranking_ffa",
+            "threshold_ffa",
+            "aggregate_bp",
+            "direct_ffa",
+        ):
             raise ValueError("unknown method")
         group = None if method == "aggregate_bp" else horizon
         batch_norm_training = self.training and any(
@@ -224,6 +229,10 @@ class RankingCNN(nn.Module):
             return pair_loss(torch.stack(margins).mean(0))
         if method == "threshold_ffa":
             return sum(threshold_loss(a, b, threshold) for a, b in zip(pos, bad))
+        if method == "direct_ffa":
+            if group != 1:
+                raise ValueError("direct_ffa requires horizon 1 (isolated blocks)")
+            return direct_credit_loss(margins)
         return sum(pair_loss(m) for m in margins)
 
     @torch.no_grad()

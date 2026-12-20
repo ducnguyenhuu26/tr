@@ -7,8 +7,8 @@ import torch
 from itertools import product
 from torch.utils.data import DataLoader, TensorDataset, Subset, Dataset
 from .models import TheoryResidualMLP
-from .objectives import pair_loss, threshold_loss
-from .diagnostics import aggregate_diagnostics
+from .objectives import direct_credit_loss, local_kind_for, pair_loss, threshold_loss
+from .diagnostics import aggregate_diagnostics, preconditioned_cue
 from .interventions import (
     evaluate_matched_steps,
     metric_interventions,
@@ -61,6 +61,7 @@ def load_config(p):
     valid_methods = {
         "ranking_ffa",
         "threshold_ffa",
+        "direct_ffa",
         "aggregate_bp",
         "ce_bp",
         "vanilla_ffa_native",
@@ -171,8 +172,51 @@ def run_id(c, upstream="unknown", config=None):
     )
 
 
+BLOCK_LR_SCHEDULES = ("uniform", "increasing", "decreasing")
+
+
+def block_lr_multipliers(schedule: str, depth: int) -> list[float]:
+    """Per-block scalar LR multipliers with unit root-mean-square (budget-matched)."""
+    if schedule == "uniform":
+        eta = np.ones(depth)
+    elif schedule == "increasing":
+        eta = np.linspace(0.5, 1.5, depth)
+    elif schedule == "decreasing":
+        eta = np.linspace(1.5, 0.5, depth)
+    else:
+        raise ValueError(f"unknown block LR schedule {schedule}")
+    return (eta / np.sqrt(np.mean(eta**2))).tolist()
+
+
+def lookup_lr_table(c, method, depth, optimizer=None):
+    """Pre-declared LR selected by the G1 grid: method@depth@optimizer > method@depth > method."""
+    table = c.get("lr_table")
+    if not table:
+        return None
+    keys = ([f"{method}@{depth}@{optimizer}"] if optimizer else []) + [
+        f"{method}@{depth}",
+        method,
+    ]
+    for key in keys:
+        if key in table:
+            if isinstance(table[key], str):
+                raise ValueError(
+                    f"lr_table[{key}] is the placeholder {table[key]!r}; "
+                    "run the LR grid and scripts/select_lr.py --write first"
+                )
+            value = float(table[key])
+            if value <= 0:
+                raise ValueError(f"lr_table[{key}] must be positive")
+            return value
+    raise ValueError(f"lr_table has no entry for {keys[0]}")
+
+
 def make_jobs(c):
     scalings = c.get("lr_scalings", ["fixed"])
+    if any(v not in BLOCK_LR_SCHEDULES for v in c.get("block_lr_schedules", [])):
+        raise ValueError(f"block_lr_schedules accepts {sorted(BLOCK_LR_SCHEDULES)}")
+    if any(v not in ("SGD", "Adam") for v in c.get("optimizers", [])):
+        raise ValueError("optimizers accepts SGD and Adam")
     if any(v not in ("fixed", "depth_scaled") for v in scalings):
         raise ValueError("lr_scalings accepts fixed and depth_scaled")
     jobs = []
@@ -180,12 +224,27 @@ def make_jobs(c):
     width_multipliers = c.get("width_multipliers", [c.get("width_multiplier", 1.0)])
     horizons = c.get("horizons", [c.get("horizon", 1)])
     spectral_rhos = c.get("spectral_rhos", [c.get("spectral_rho", 0.0)])
-    for scale in scalings:
+    lr_grid = [float(v) for v in c.get("lr_grid", [c["lr"]])]
+    if not lr_grid or any(v <= 0 for v in lr_grid):
+        raise ValueError("lr_grid must contain positive learning rates")
+    for scale, base_lr in product(scalings, lr_grid):
         for m in c["methods"]:
             for d in c["depths"]:
                 for s in c["seeds"]:
-                    for architecture, width_multiplier, horizon, rho in product(
-                        architectures, width_multipliers, horizons, spectral_rhos
+                    for (
+                        architecture,
+                        width_multiplier,
+                        horizon,
+                        rho,
+                        schedule,
+                        optimizer_name,
+                    ) in product(
+                        architectures,
+                        width_multipliers,
+                        horizons,
+                        spectral_rhos,
+                        c.get("block_lr_schedules", ["uniform"]),
+                        c.get("optimizers", ["SGD"]),
                     ):
                         job = dict(
                             protocol=c["protocol"],
@@ -196,7 +255,7 @@ def make_jobs(c):
                             epochs=int(c["epochs"]),
                             width=int(c["width"]),
                             batch_size=int(c["batch_size"]),
-                            base_lr=float(c["lr"]),
+                            base_lr=base_lr,
                             threshold=float(c.get("threshold", 2.0)),
                             optimizer="SGD",
                             goodness="sum squared activation",
@@ -206,6 +265,23 @@ def make_jobs(c):
                                 "data_split", "official-train stratified 90/10"
                             ),
                         )
+                        table_lr = lookup_lr_table(
+                            c, m, int(d), optimizer_name if "optimizers" in c else None
+                        )
+                        if table_lr is not None:
+                            if len(lr_grid) > 1:
+                                raise ValueError("use either lr_grid or lr_table")
+                            job["base_lr"] = table_lr
+                            job["lr_source"] = "lr_table"
+                        if not architecture:
+                            # Frozen spec v1 (docs/FORMULATION.md): optional
+                            # optimizer and per-block scalar LR schedule axes.
+                            # Keys are added only when declared so that earlier
+                            # run identities are unchanged.
+                            if "block_lr_schedules" in c:
+                                job["block_lr_schedule"] = schedule
+                            if "optimizers" in c:
+                                job["optimizer"] = optimizer_name
                         if architecture:
                             physical_depth = physical_block_count(
                                 architecture, int(c.get("residual_blocks", 6))
@@ -894,7 +970,15 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         )
     )
     (rd / "environment.json").write_text(json.dumps(environment(), indent=2))
-    optim = torch.optim.SGD(model.blocks.parameters(), lr=lr)
+    eta = block_lr_multipliers(job.get("block_lr_schedule", "uniform"), job["depth"])
+    groups = [
+        {"params": list(block.parameters()), "lr": lr * multiplier}
+        for block, multiplier in zip(model.blocks, eta)
+    ]
+    if job.get("optimizer", "SGD") == "Adam":
+        optim = torch.optim.Adam(groups, lr=lr)
+    else:
+        optim = torch.optim.SGD(groups, lr=lr)
     start = 1
     step = 0
     ckpt = rd / "checkpoint.pt"
@@ -988,7 +1072,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 if not (r.get("run_id") == rid and int(r["epoch"]) == epoch)
             ] + [row]
             if epoch in diagnostic_epochs:
-                kind = "threshold" if job["method"] == "threshold_ffa" else "ranking"
+                kind = local_kind_for(job["method"])
                 gkind = (
                     "actual_bp" if job["method"] == "aggregate_bp" else "actual_local"
                 )
@@ -1009,6 +1093,16 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 ):
                     raise RuntimeError(
                         f"diagnostic balance tolerance failed: observed={diag.balance_error_scaled}, tolerance={tolerance}"
+                    )
+                precond = {}
+                if job.get("optimizer", "SGD") == "Adam" and gkind == "actual_local":
+                    _, precond_params, precond_g, precond_b, _ = (
+                        gradients_for_task_and_local(
+                            model, dx, dy, dneg, local_kind=kind, threshold=threshold
+                        )
+                    )
+                    precond = preconditioned_cue(
+                        precond_params, precond_g, precond_b, optim
                     )
                 strict_counterfactual = None
                 if gkind == "actual_bp":
@@ -1035,6 +1129,8 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                     "D": diag.D,
                     "O": diag.O,
                     "CUE": diag.CUE,
+                    **diag.coordination_fields(),
+                    **precond,
                     "actual_bp_CUE": diag.CUE if gkind == "actual_bp" else None,
                     "strict_counterfactual_CUE": (
                         strict_counterfactual.CUE if strict_counterfactual else None
@@ -1211,6 +1307,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                         "D": extra_diag.D,
                         "O": extra_diag.O,
                         "CUE": extra_diag.CUE,
+                        **extra_diag.coordination_fields(),
                         "actual_bp_CUE": (
                             extra_diag.CUE if gkind == "actual_bp" else None
                         ),
@@ -1321,16 +1418,25 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                     optim.zero_grad(set_to_none=True)
                     epoch_losses = []
                     for j, block in enumerate(model.blocks):
-                        block_loss = (
-                            pair_loss(margins[j])
-                            if job["method"] == "ranking_ffa"
-                            else threshold_loss(*scores[j], threshold)
-                        )
+                        if job["method"] == "direct_ffa":
+                            # Reported per-block value: the shared task loss.
+                            block_loss = pair_loss(
+                                torch.stack(margins).mean(0)
+                            ).detach()
+                        elif job["method"] == "ranking_ffa":
+                            block_loss = pair_loss(margins[j])
+                        else:
+                            block_loss = threshold_loss(*scores[j], threshold)
                         epoch_losses.append(block_loss)
                     # Strict local blocks have detached inputs, so summing their
                     # losses gives exactly the union of per-block gradients.
                     # Keep the historical mean only for the reported loss.
-                    summed_local_loss = torch.stack(epoch_losses).sum()
+                    summed_local_loss = (
+                        # Forward-only direct credit: block j receives exactly d_j.
+                        direct_credit_loss(margins)
+                        if job["method"] == "direct_ffa"
+                        else torch.stack(epoch_losses).sum()
+                    )
                     summed_local_loss.backward()
                     optim.step()
                     loss = torch.stack(

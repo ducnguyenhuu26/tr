@@ -10,6 +10,25 @@ def pair_loss(margins: torch.Tensor) -> torch.Tensor:
     return (2.0 / margins.numel()) * F.softplus(-margins / 2).sum()
 
 
+def local_kind_for(method: str) -> str:
+    """Diagnostic local objective that matches a training method."""
+    return {"threshold_ffa": "threshold", "direct_ffa": "direct"}.get(method, "ranking")
+
+
+def direct_credit_loss(local_margins) -> torch.Tensor:
+    """Direct-credit FFA objective (FORMULATION v1.1).
+
+    ``local_margins`` are the per-block margins of a forward pass whose block
+    inputs are detached, so margin k depends on block k's parameters only. The
+    loss is L * pair_loss(mean_k m_k): its gradient with respect to block j is
+    exactly the direct credit d_j = sum_i s_i dm_{j,i}/dw_j with
+    s = pair_residual(m_bar). The rule is forward-only: each block needs its own
+    margin and one broadcast scalar per example, ell'(m_bar).
+    """
+    stacked = torch.stack(list(local_margins))
+    return stacked.shape[0] * pair_loss(stacked.mean(0))
+
+
 def pair_residual(margins: torch.Tensor) -> torch.Tensor:
     """Detached derivative of pair_loss with respect to its margin vector."""
     return -torch.sigmoid(-margins.detach() / 2) / margins.numel()

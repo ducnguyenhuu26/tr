@@ -32,7 +32,22 @@ from .interventions import (
     evaluate_matched_steps,
     metric_interventions,
 )
-from .objectives import pair_loss
+from .objectives import local_kind_for, pair_loss
+
+_COORDINATION_KEYS = (
+    "O_direct",
+    "CUE_direct",
+    "mismatch_norm_ratio",
+    "layer_cos_min",
+    "frac_layers_negative_cos",
+)
+
+
+def _coordination_fields(diag):
+    """Grouped-horizon diagnostics have no balance decomposition: keep the keys, null values."""
+    if hasattr(diag, "coordination_fields"):
+        return diag.coordination_fields()
+    return {key: getattr(diag, key, None) for key in _COORDINATION_KEYS}
 
 
 def run(config, out, device="cpu", resume=False, max_hours=None):
@@ -40,7 +55,12 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     run_id = str(cfg.get("run_id", out.name))
-    if cfg["method"] not in ("ranking_ffa", "threshold_ffa", "aggregate_bp"):
+    if cfg["method"] not in (
+        "ranking_ffa",
+        "threshold_ffa",
+        "aggregate_bp",
+        "direct_ffa",
+    ):
         raise ValueError("unknown method")
     if cfg["dataset"] == "synthetic":
         if cfg.get("protocol") != "smoke":
@@ -223,7 +243,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
     retained_epochs.add(int(cfg["epochs"]))
     retained_epochs &= set(range(0, int(cfg["epochs"]) + 1))
 
-    local_kind = "threshold" if cfg["method"] == "threshold_ffa" else "ranking"
+    local_kind = local_kind_for(cfg["method"])
     is_bp = cfg["method"] == "aggregate_bp"
     horizon = int(cfg.get("horizon", 1))
 
@@ -364,6 +384,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
                     "D": diag.D,
                     "O": diag.O,
                     "CUE": diag.CUE,
+                    **_coordination_fields(diag),
                     "B": diag.B,
                     "Q": diag.Q,
                     "V": diag.V,
@@ -522,6 +543,7 @@ def run(config, out, device="cpu", resume=False, max_hours=None):
                     "D": extra_diag.D,
                     "O": extra_diag.O,
                     "CUE": extra_diag.CUE,
+                    **_coordination_fields(extra_diag),
                     "B": extra_diag.B,
                     "Q": extra_diag.Q,
                     "V": extra_diag.V,

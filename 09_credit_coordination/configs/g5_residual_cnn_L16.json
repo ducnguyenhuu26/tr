@@ -1,0 +1,46 @@
+{
+  "spec": "FORMULATION v1 / G5 (external validity): fixed-width residual CNN, 16 blocks; satisfies Assumption 1. Run after G1-like grid on L=8 only.",
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": [
+    "ranking_ffa",
+    "direct_ffa",
+    "threshold_ffa",
+    "aggregate_bp"
+  ],
+  "architecture": "residual_cnn",
+  "residual_blocks": 16,
+  "depths": [
+    16
+  ],
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "epochs": 100,
+  "width": 128,
+  "width_multiplier": 1.0,
+  "batch_size": 128,
+  "lr": 1.0,
+  "lr_table": {
+    "ranking_ffa": "FILL_FROM_G1",
+    "threshold_ffa": "FILL_FROM_G1",
+    "aggregate_bp": "FILL_FROM_G1",
+    "direct_ffa": "FILL_FROM_G1"
+  },
+  "diagnostic_epochs": [
+    0,
+    1,
+    5,
+    10,
+    25,
+    50,
+    75,
+    100
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "diagnostic_balance_tolerance": 1e-07
+}

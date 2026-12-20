@@ -40,6 +40,22 @@ class BalanceResult:
     layers: list[dict[str, float]]
     valid: bool
     invalid_reason: str | None = None
+    # Coordination/mismatch separation (frozen spec v1, see docs/FORMULATION.md).
+    O_direct: float | None = None
+    CUE_direct: float | None = None
+    mismatch_norm_ratio: float | None = None
+    layer_cos_min: float | None = None
+    frac_layers_negative_cos: float | None = None
+
+    def coordination_fields(self) -> dict:
+        """Report-ready extras: e=0 counterfactual CUE and per-layer conflict summary."""
+        return {
+            "O_direct": self.O_direct,
+            "CUE_direct": self.CUE_direct,
+            "mismatch_norm_ratio": self.mismatch_norm_ratio,
+            "layer_cos_min": self.layer_cos_min,
+            "frac_layers_negative_cos": self.frac_layers_negative_cos,
+        }
 
 
 def balance_from_gradients(
@@ -101,7 +117,25 @@ def balance_from_gradients(
         )
     valid = float(O) > 0 and math.isfinite(float(O))
     reason = None if valid else "O is zero or nonfinite; CUE undefined"
-    return BalanceResult(
+    # e=0 counterfactual: replace each local derivative g_j by the direct task
+    # credit d_j (same residual as T). Then D - X = B + Q + V exactly.
+    O_direct = sum((a * b for a, b in zip(norms_p, norms_d)), torch.zeros_like(D))
+    cue_direct = (
+        float((D - X) / O_direct)
+        if float(O_direct) > 0 and math.isfinite(float(O_direct))
+        else None
+    )
+    g_sq = sum((x * x for x in norms_g), torch.zeros_like(D))
+    mis_sq = sum(
+        (
+            _dot([a - c for a, c in zip(gj, dj)], [a - c for a, c in zip(gj, dj)])
+            for gj, dj in zip(g, d)
+        ),
+        torch.zeros_like(D),
+    )
+    mismatch_ratio = float((mis_sq / g_sq).sqrt()) if float(g_sq) > 0 else None
+    cosines = [row["local_cos"] for row in layers if math.isfinite(row["local_cos"])]
+    result = BalanceResult(
         float(D),
         float(O),
         float(D / O) if valid else None,
@@ -115,4 +149,12 @@ def balance_from_gradients(
         layers,
         valid,
         reason,
+        O_direct=float(O_direct),
+        CUE_direct=cue_direct,
+        mismatch_norm_ratio=mismatch_ratio,
+        layer_cos_min=min(cosines) if cosines else None,
+        frac_layers_negative_cos=(
+            sum(c < 0 for c in cosines) / len(cosines) if cosines else None
+        ),
     )
+    return result

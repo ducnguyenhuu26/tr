@@ -404,11 +404,18 @@ def dense_transport_reference():
     }
 
 
+def proved_homogeneous_bound(L: int) -> float:
+    """Corollary 1 (tightened): homogeneous geometry, e = 0."""
+    return math.sqrt(2 * L / (L + 1)) / (2 * L)
+
+
 def v3_profiles():
     # Homogeneous finite-credit inequality under constant PSD geometry.
     rng = np.random.default_rng(90210)
     min_cue = float("inf")
     tested = 0
+    conjecture_violations = 0
+    tent_values = {}
     for L in (2, 3, 8, 32):
         for _ in range(500):
             a = rng.normal(size=(L, 5))
@@ -420,10 +427,26 @@ def v3_profiles():
             cue = num / den
             min_cue = min(min_cue, cue)
             tested += 1
-            if cue < 1 / (L + 1) - 1e-12:
+            # Proved bound (FORMULATION v1, C1): CUE >= sqrt(2L/(L+1)) / (2L).
+            if cue < proved_homogeneous_bound(L) - 1e-12:
                 raise AssertionError(
-                    f"homogeneous lower bound failed at L={L}: CUE={cue}"
+                    f"proved homogeneous lower bound failed at L={L}: CUE={cue}"
                 )
+            # Conjectured sharper bound (Conj-A); a violation is a finding, not a bug.
+            if cue < 1 / (L + 1) - 1e-12:
+                conjecture_violations += 1
+    # The tent profile attains 2(L+1)/(L^2+2L+2) for even L (P-tent).
+    for L in (2, 4, 8, 32, 64):
+        m = L // 2
+        a = np.array([-m / (m + 1)] * m + [1.0] * m)[:, None]
+        S = np.flip(np.cumsum(np.flip(a, axis=0), axis=0), axis=0)
+        cue = float(np.sum(S * a)) / float(
+            np.sum(np.linalg.norm(S, axis=1) * np.linalg.norm(a, axis=1))
+        )
+        expected = 2 * (L + 1) / (L**2 + 2 * L + 2)
+        if abs(cue - expected) > 1e-12 or cue < proved_homogeneous_bound(L):
+            raise AssertionError(f"tent profile check failed at L={L}: {cue}")
+        tent_values[L] = cue
     # Continuous-depth integral, independently by dense trapezoidal quadrature and discretization.
     from numpy import sin, cos, pi
 
@@ -498,8 +521,10 @@ def v3_profiles():
         "status": "PASS",
         "homogeneous_profiles": tested,
         "homogeneous_min_observed_cue": min_cue,
-        "homogeneous_lower_bound_checked": "1/(L+1)",
-        "bound_scope": "finite random profiles checked; not a universal proof",
+        "homogeneous_lower_bound_checked": "sqrt(2L/(L+1))/(2L) (proved)",
+        "conjectured_bound_1_over_L_plus_1_violations": conjecture_violations,
+        "tent_profile_cue": tent_values,
+        "bound_scope": "proved bound asserted; 1/(L+1) is a conjecture, counted only",
         "continuous_profiles": cont,
         "rotating_range_rank": 1,
         "rotating_negative_eigenvalue_min": min(eigmins),

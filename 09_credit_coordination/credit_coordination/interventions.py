@@ -4,7 +4,7 @@ import random
 from typing import Callable, Sequence
 import numpy as np
 import torch
-from .objectives import pair_loss, pair_residual, threshold_loss
+from .objectives import direct_credit_loss, pair_loss, pair_residual, threshold_loss
 
 TensorBlocks = Sequence[Sequence[torch.Tensor]]
 
@@ -305,6 +305,8 @@ def gradients_for_task_and_local(
     for j, (block, m) in enumerate(zip(block_params, local_m)):
         if local_kind == "ranking":
             loss = pair_loss(m)
+        elif local_kind == "direct":
+            loss = direct_credit_loss(local_m)
         else:
             loss = threshold_loss(
                 model.goodness(local_pos[j]), model.goodness(local_neg[j]), threshold

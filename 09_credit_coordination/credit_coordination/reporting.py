@@ -48,6 +48,7 @@ _SCIENTIFIC_GROUP_FIELDS = frozenset(
         "learning_rate",
         "lr_scaling",
         "lr_scaling_policy",
+        "block_lr_schedule",
         "scheduler",
         "momentum",
         "weight_decay",
