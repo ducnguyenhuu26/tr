@@ -62,6 +62,40 @@ class TheoryResidualMLP(nn.Module):
     def goodness(self, h: torch.Tensor) -> torch.Tensor:
         return h.square().sum(-1)
 
+    def stacked_goodness(self, x, y_pos, y_neg, local: bool):
+        """Goodness of all blocks as two ``[L, B]`` tensors (positive, negative).
+
+        With ``local=True`` block inputs are detached, exactly as in
+        ``forward_chain(detach_between=True)``. The inputs are found without a
+        graph, and all blocks are then evaluated in one batched product, so the
+        backward pass costs a constant number of kernels instead of O(L).
+        """
+        with torch.no_grad():  # stem and label embedding are fixed
+            base = self.stem(x.flatten(1))
+            h = torch.cat((base + self.label(y_pos), base + self.label(y_neg)))
+        post = self.norm_placement == "post_linear"
+        if local:
+            sources = []
+            with torch.no_grad():
+                for norm, block in zip(self.norms, self.blocks):
+                    sources.append(h)
+                    z = norm(block(h)) if post else block(norm(h))
+                    h = h + F.gelu(z) / self.depth
+            source = torch.stack(sources)
+            weight = torch.stack([block.weight for block in self.blocks]).mT
+            norm = self.norms[0]  # affine-free and identical in every block
+            z = norm(source @ weight) if post else norm(source) @ weight
+            states = source + F.gelu(z) / self.depth
+        else:
+            outs = []
+            for norm, block in zip(self.norms, self.blocks):
+                z = norm(block(h)) if post else block(norm(h))
+                h = h + F.gelu(z) / self.depth
+                outs.append(h)
+            states = torch.stack(outs)
+        good = self.goodness(states)
+        return good[:, : len(x)], good[:, len(x) :]
+
     def margins(
         self,
         x: torch.Tensor,
@@ -90,18 +124,13 @@ class TheoryResidualMLP(nn.Module):
             raise ValueError("chunk_size must be positive")
         device = x.device
         classes = self.label.num_embeddings
+        base = self.stem(x.flatten(1))
         scores = []
         for start in range(0, classes, chunk_size):
             labels = torch.arange(
                 start, min(start + chunk_size, classes), device=device
             )
-            xx = (
-                x[:, None]
-                .expand(-1, len(labels), *x.shape[1:])
-                .reshape(-1, *x.shape[1:])
-            )
-            yy = labels[None, :].expand(x.shape[0], -1).reshape(-1)
-            hidden = self.stem(xx.flatten(1)) + self.label(yy)
+            hidden = (base[:, None] + self.label(labels)[None]).flatten(0, 1)
             score_sum = hidden.new_zeros(hidden.shape[0])
             for norm, block in zip(self.norms, self.blocks):
                 branch = F.gelu(norm(block(hidden)))

@@ -29,6 +29,31 @@ def direct_credit_loss(local_margins) -> torch.Tensor:
     return stacked.shape[0] * pair_loss(stacked.mean(0))
 
 
+def training_losses(good_pos, good_neg, method: str, threshold: float):
+    """Objective to differentiate and per-run reported loss from ``[L, B]`` goodness.
+
+    Local rules: the sum over blocks of each block's own loss. Block inputs are
+    detached, so its gradient is the union of the per-block gradients.
+    """
+    depth, batch = good_pos.shape
+    if method == "threshold_ffa":
+        total = (
+            F.softplus(threshold - good_pos).sum()
+            + F.softplus(good_neg - threshold).sum()
+        ) / batch
+        return total, total.detach() / depth
+    margins = good_pos - good_neg
+    if method == "ranking_ffa":
+        total = (2.0 / batch) * F.softplus(-margins / 2).sum()
+        return total, total.detach() / depth
+    task = pair_loss(margins.mean(0))
+    if method == "direct_ffa":  # forward-only direct credit, see direct_credit_loss
+        return depth * task, task.detach()
+    if method == "aggregate_bp":
+        return task, task.detach()
+    raise ValueError(f"no training objective for {method}")
+
+
 def pair_residual(margins: torch.Tensor) -> torch.Tensor:
     """Detached derivative of pair_loss with respect to its margin vector."""
     return -torch.sigmoid(-margins.detach() / 2) / margins.numel()

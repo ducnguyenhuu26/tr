@@ -1,5 +1,6 @@
 """Run the pre-registered campaign (docs/SCENARIOS.md) stage by stage, resumably.
 
+  python scripts/campaign.py bench  --root ROOT
   python scripts/campaign.py status --root ROOT
   python scripts/campaign.py run    --root ROOT --data DATA --max-hours 5
 
@@ -7,6 +8,8 @@
 rates from the finished grids, extends a grid once when the best value sits on its
 edge, and writes the filled configs to ROOT/configs. Main stages run one seed at a
 time, so every completed seed already gives a full figure.
+
+Several jobs share one GPU. ``run`` measures the best number once per machine type.
 
 DATA holds cifar10/, cifar100/ and fashion_mnist/ in torchvision layout.
 """
@@ -17,8 +20,10 @@ import argparse
 import csv
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -53,6 +58,7 @@ for _blocks in (4, 8, 16):
         (f"g5_L{_blocks}", f"g5_residual_cnn_L{_blocks}", f"g5grid_L{_blocks}"),
     ]
 MAX_ATTEMPTS = 2
+MPS_DIR = "/tmp/ff-mps"
 
 
 class CampaignStop(RuntimeError):
@@ -149,10 +155,84 @@ def predict_seconds(costs, depth):
     return max(0.0, costs[low] + slope * (depth - low))
 
 
+def worker_environment(mps):
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    if mps:  # lets kernels of different processes overlap on the GPU
+        env.update(CUDA_MPS_PIPE_DIRECTORY=MPS_DIR, CUDA_MPS_LOG_DIRECTORY=MPS_DIR)
+    return env
+
+
+def start_mps():
+    """Start the NVIDIA multi-process service if this machine offers it."""
+    Path(MPS_DIR).mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            ["nvidia-cuda-mps-control", "-d"],
+            env=worker_environment(True),
+            capture_output=True,
+            timeout=20,
+        )
+        return True  # an already running daemon also lands here
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def throughput(count, mps, device, seconds=8.0, depth=64):
+    """Total training steps per second of ``count`` simultaneous processes."""
+    command = [sys.executable, "-m", "credit_coordination.bench", "--device", device]
+    command += ["--seconds", str(seconds), "--depth", str(depth)]
+    children = [
+        subprocess.Popen(
+            command,
+            cwd=PKG,
+            env=worker_environment(mps),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for _ in range(count)
+    ]
+    guard = threading.Timer(180, lambda: [c.kill() for c in children])
+    guard.start()
+    try:
+        if any(c.stdout.readline().strip() != "ready" for c in children):
+            return 0.0
+        for c in children:
+            c.stdin.write("go\n")
+            c.stdin.flush()
+        return sum(float(c.stdout.readline() or "nan") for c in children)
+    except (OSError, ValueError):
+        return 0.0
+    finally:
+        guard.cancel()
+        for c in children:
+            c.kill()
+            c.wait()
+
+
+def choose_workers(results):
+    """Fewest processes within 5% of the best measured throughput."""
+    valid = [r for r in results if r["steps_per_sec"] > 0]  # also drops NaN
+    if not valid:
+        raise CampaignStop("the GPU benchmark produced no valid measurement")
+    best = max(r["steps_per_sec"] for r in valid)
+    near = [r for r in valid if r["steps_per_sec"] >= 0.95 * best]
+    return min(near, key=lambda r: (r["workers"], -r["steps_per_sec"]))
+
+
+def machine(device):
+    import torch
+
+    gpu = torch.cuda.get_device_name(device) if device.startswith("cuda") else "cpu"
+    return {"gpu": gpu, "cpus": os.cpu_count()}
+
+
 class Campaign:
     def __init__(self, root, data=None):
         self.root = Path(root)
         self.data = Path(data) if data else None
+        self.workers, self.mps = 1, False
         self.commit = upstream_commit()
         self.attempts_path = self.root / "attempts.json"
         self.attempts = read_json(self.attempts_path, {}) or {}
@@ -232,6 +312,33 @@ class Campaign:
         print(f"[lr] {config}: {value['lr_table']}")
         return target
 
+    def tune(self, device, force=False):
+        """Measure how many jobs this GPU should run at once; cached per machine."""
+        path, here = self.root / "bench.json", machine(device)
+        saved = read_json(path)
+        if force or not saved or saved["machine"] != here:
+            print(f"[bench] {here}", flush=True)
+            results = []
+            for mps in (False, True):
+                if mps and not start_mps():
+                    print("  MPS is not available")
+                    break
+                for count in (1, 4, 8, 12, 16):
+                    if count > 2 * here["cpus"]:
+                        break
+                    rate = throughput(count, mps, device)
+                    results.append(dict(workers=count, mps=mps, steps_per_sec=rate))
+                    label = "with MPS" if mps else "without MPS"
+                    print(f"  {count:2} jobs {label}: {rate:.0f} steps/s", flush=True)
+            saved = {"machine": here, "best": choose_workers(results)}
+            saved["results"] = [r for r in results if r["steps_per_sec"] > 0]
+            write_json(path, saved)
+        best = saved["best"]
+        self.workers, self.mps = best["workers"], best["mps"]
+        if self.mps and not start_mps():
+            self.mps = False
+        print(f"[bench] {self.workers} jobs at once, MPS {'on' if self.mps else 'off'}")
+
     # -- execution -------------------------------------------------------
     def execute(self, config_path, out, deadline, by_seed):
         """Run pending jobs. Returns True when every job of the stage is terminal."""
@@ -266,13 +373,23 @@ class Campaign:
         command += ["--config", str(config_path), "--out", str(out)]
         command += ["--data-root", str(self.data / dataset), "--resume"]
         command += ["--device", self.device, "--max-hours", f"{hours:.3f}"]
+        workers = min(self.workers, len(batch))
+        blocks = [j["depth"] for j in batch if j.get("architecture")]
+        if blocks:  # convolutional activations, not the CPU, are the limit
+            workers = min(workers, max(1, 32 // max(blocks)))
+        command += ["--workers", str(workers), "--share-device"]
         command += ["--only-runs", ",".join(j["run_id"] for j in batch)]
         label = Path(out).relative_to(self.root).as_posix()
-        print(f"[{label}] {len(batch)} jobs, {hours:.1f} h left", flush=True)
+        print(f"[{label}] {len(batch)} jobs, {workers} at once, {hours:.1f} h left", flush=True)
         began, shown = time.time(), 0
         with (Path(out) / "campaign.log").open("a", encoding="utf-8") as log:
             child = subprocess.Popen(
-                command, cwd=PKG, stdout=log, stderr=subprocess.STDOUT
+                command,
+                cwd=PKG,
+                env=worker_environment(self.mps),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
             try:
                 while child.poll() is None:
@@ -283,7 +400,12 @@ class Campaign:
                         minutes = (time.time() - began) / 60
                         print(f"  {done}/{len(batch)} ok, {minutes:.0f} min", flush=True)
             except BaseException:
-                child.terminate()
+                # Stop the workers too, or they would keep the GPU and their locks.
+                if hasattr(os, "killpg"):
+                    os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    child.terminate()
+                child.wait()
                 raise
         if child.returncode:
             raise CampaignStop(f"runner failed; see {Path(out) / 'campaign.log'}")
@@ -372,6 +494,8 @@ class Campaign:
     # -- reporting -------------------------------------------------------
     def status(self):
         costs = epoch_seconds(self.root)
+        saved = read_json(self.root / "bench.json")
+        workers = saved["best"]["workers"] if saved else self.workers
         print("seconds per epoch by depth:", {d: round(v, 1) for d, v in costs.items()})
         total = 0.0
         print(f"{'stage':18}{'ok':>5}{'failed':>8}{'left':>6}{'hours left':>12}")
@@ -392,14 +516,15 @@ class Campaign:
             if not any(j.get("architecture") for j in left):
                 parts = [predict_seconds(costs, j["depth"]) for j in left]
                 if None not in parts:
-                    hours = sum(p * j["epochs"] for p, j in zip(parts, left)) / 3600
+                    hours = sum(p * j["epochs"] for p, j in zip(parts, left))
+                    hours /= 3600 * workers
                     total += hours
             shown = "?" if hours is None else f"{hours:.1f}"
             print(
                 f"{stage:18}{states.count('ok'):>5}{states.count('failed'):>8}"
                 f"{len(left):>6}{shown:>12}"
             )
-        print(f"measured part of the remaining work: {total:.1f} GPU-hours")
+        print(f"measured part of the remaining work: {total:.1f} hours with {workers} jobs at once")
 
 
 def plan_quietly(config_path, out):
@@ -412,12 +537,13 @@ def plan_quietly(config_path, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=("run", "status"))
+    ap.add_argument("command", choices=("run", "status", "bench"))
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--data", type=Path)
     ap.add_argument("--max-hours", type=float, default=5.0)
     ap.add_argument("--until", choices=[s[0] for s in STAGES])
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--workers", default="auto", help="jobs at once, or auto")
     a = ap.parse_args()
     a.root = a.root.resolve()
     a.data = a.data.resolve() if a.data else None
@@ -426,9 +552,15 @@ def main():
     if a.command == "status":
         campaign.status()
         return
-    if a.data is None:
+    if a.command == "run" and a.data is None:
         ap.error("run needs --data")
     try:
+        if a.command == "bench" or a.workers == "auto":
+            campaign.tune(a.device, force=a.command == "bench")
+        else:
+            campaign.workers = int(a.workers)
+        if a.command == "bench":
+            return
         campaign.run(a.max_hours, a.until, a.device)
     except CampaignStop as stop:
         sys.exit(f"STOP: {stop}")

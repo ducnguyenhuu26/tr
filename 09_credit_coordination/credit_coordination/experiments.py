@@ -7,7 +7,7 @@ import torch
 from itertools import product
 from torch.utils.data import DataLoader, TensorDataset, Subset, Dataset
 from .models import TheoryResidualMLP
-from .objectives import direct_credit_loss, local_kind_for, pair_loss, threshold_loss
+from .objectives import local_kind_for, pair_loss, training_losses
 from .diagnostics import (
     aggregate_diagnostics,
     cross_rule_diagnostics,
@@ -19,7 +19,7 @@ from .interventions import (
     metric_interventions,
     gradients_for_task_and_local,
 )
-from .datasets_v2 import MLP_DATASETS, mlp_dataset
+from .datasets_v2 import MLP_DATASETS, DecodedCIFARDataset, mlp_dataset
 from .cnn_v2 import physical_block_count
 
 
@@ -182,6 +182,7 @@ def run_id(c, upstream="unknown", config=None):
     )
 
 
+CHECKPOINT_SECONDS = 60
 BLOCK_LR_SCHEDULES = ("uniform", "increasing", "decreasing")
 
 
@@ -414,6 +415,9 @@ def initialize_cuda_device(device):
     index = torch.cuda.current_device() if device.index is None else int(device.index)
     torch.cuda.set_device(index)
     torch.cuda.reset_peak_memory_stats(index)
+    # Ampere GPUs run convolutions in TF32 by default; diagnostics need float32.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     return torch.device("cuda", index)
 
 
@@ -606,6 +610,59 @@ class SubsetWithMetadata(Subset):
         super().__init__(dataset, indices)
         self.targets = [dataset.targets[i] for i in indices]
         self.sample_ids = [dataset.sample_ids[i] for i in indices]
+
+
+class _IndexDataset(Dataset):
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, index):
+        return index
+
+    def __getitems__(self, indices):
+        return torch.as_tensor(indices)
+
+
+def _identity(batch):
+    return batch
+
+
+class DeviceLoader:
+    """Batches of a fixed dataset kept on the training device.
+
+    A DataLoader over indices supplies the order, so shuffling consumes the same
+    generator states as a DataLoader over the images themselves.
+    """
+
+    def __init__(self, subset, batch_size, device, shuffle=False, generator=None):
+        base, rows = subset.dataset, torch.as_tensor(subset.indices)
+        self.scale = isinstance(base, DecodedCIFARDataset)
+        images = base.pixels if self.scale else base.x
+        self.images = images[rows].to(device)
+        self.labels = torch.as_tensor(subset.targets, dtype=torch.long).to(device)
+        self.mean = self.std = None
+        if self.scale and base.mean is not None:
+            self.mean, self.std = base.mean.to(device), base.std.to(device)
+        self.index = DataLoader(
+            _IndexDataset(len(rows)),
+            batch_size=batch_size,
+            shuffle=shuffle,
+            generator=generator,
+            collate_fn=_identity,
+        )
+
+    def __iter__(self):
+        for rows in self.index:
+            rows = rows.to(self.images.device)
+            x = self.images[rows]
+            if self.scale:
+                x = x.to(torch.float32).div_(255.0)
+                if self.mean is not None:
+                    x = (x - self.mean) / self.std
+            yield x, self.labels[rows]
 
 
 def evaluate_validation(model, loader, negative_labels, device):
@@ -826,18 +883,12 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         diag_ds, batch_size=len(diag_indices), shuffle=False, num_workers=0
     )
     gen = torch.Generator().manual_seed(job["seed"] + 313)
-    train_dl = DataLoader(
-        train_ds,
-        batch_size=job["batch_size"],
-        shuffle=True,
-        generator=gen,
-        num_workers=0,
-    )
-    val_dl = DataLoader(
-        val_ds, batch_size=job["batch_size"], shuffle=False, num_workers=0
-    )
-    torch.manual_seed(job["seed"])
     device = initialize_cuda_device(device)
+    train_dl = DeviceLoader(
+        train_ds, job["batch_size"], device, shuffle=True, generator=gen
+    )
+    val_dl = DeviceLoader(val_ds, 512, device)
+    torch.manual_seed(job["seed"])
     model = TheoryResidualMLP(
         job["depth"],
         job["width"],
@@ -989,6 +1040,8 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         {"params": list(block.parameters()), "lr": lr * multiplier}
         for block, multiplier in zip(model.blocks, eta)
     ]
+    if len(set(eta)) == 1:  # one group lets the optimizer update all blocks at once
+        groups = [{"params": [p for g in groups for p in g["params"]], "lr": lr}]
     if job.get("optimizer", "SGD") == "Adam":
         optim = torch.optim.Adam(groups, lr=lr)
     else:
@@ -1065,9 +1118,18 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         )
         diagnostic_epochs.add(job["epochs"])
 
+        last_saved = time.monotonic()
+        budget_spent = False
+
+        def out_of_time():
+            return (
+                max_hours is not None
+                and (max_hours * 3600 - (time.monotonic() - start_time)) < 120
+            )
+
         def record_epoch(epoch, train_loss):
             nonlocal train_rows, credit_rows, layer_rows, step_rows, intervention_rows
-            nonlocal rule_rows, transport_rows
+            nonlocal rule_rows, transport_rows, last_saved
             if epoch in validation_epochs:
                 val_acc, val_loss, val_n = evaluate_validation(
                     model, val_dl, validation_negatives, device
@@ -1408,6 +1470,15 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                         }
                         for layer in extra_diag.layers
                     )
+            # Diagnostics and the final epoch are always saved; other epochs at most
+            # once a minute, because storage is slower than a shallow epoch.
+            if not (
+                epoch in diagnostic_epochs
+                or budget_spent
+                or time.monotonic() - last_saved >= CHECKPOINT_SECONDS
+            ):
+                return
+            last_saved = time.monotonic()
             # Metrics reach disk atomically before the checkpoint advances its epoch.
             atomic_csv(rd / "training.csv", train_rows, ("run_id", "epoch"))
             atomic_csv(rd / "credit.csv", credit_rows, ("run_id", "epoch", "probe_id"))
@@ -1453,62 +1524,25 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
             model.train()
             losses = []
             for x, y in train_dl:
-                x = x.to(device)
-                y = y.to(device)
                 neg = uniform_wrong_labels(y, num_classes)
-                if job["method"] == "aggregate_bp":
-                    margins, _, _ = model.margins(x, y, neg)
-                    loss = pair_loss(torch.stack(margins).mean(0))
-                    optim.zero_grad(set_to_none=True)
-                    loss.backward()
-                    optim.step()
-                else:
-                    if job["method"] == "threshold_ffa":
-                        hp = model.forward_chain(x, y, detach_between=True)
-                        hn = model.forward_chain(x, neg, detach_between=True)
-                        scores = [
-                            (model.goodness(a), model.goodness(b))
-                            for a, b in zip(hp, hn)
-                        ]
-                    else:
-                        margins, _, _ = model.margins(x, y, neg, detach_between=True)
-                    optim.zero_grad(set_to_none=True)
-                    epoch_losses = []
-                    for j, block in enumerate(model.blocks):
-                        if job["method"] == "direct_ffa":
-                            # Reported per-block value: the shared task loss.
-                            block_loss = pair_loss(
-                                torch.stack(margins).mean(0)
-                            ).detach()
-                        elif job["method"] == "ranking_ffa":
-                            block_loss = pair_loss(margins[j])
-                        else:
-                            block_loss = threshold_loss(*scores[j], threshold)
-                        epoch_losses.append(block_loss)
-                    # Strict local blocks have detached inputs, so summing their
-                    # losses gives exactly the union of per-block gradients.
-                    # Keep the historical mean only for the reported loss.
-                    summed_local_loss = (
-                        # Forward-only direct credit: block j receives exactly d_j.
-                        direct_credit_loss(margins)
-                        if job["method"] == "direct_ffa"
-                        else torch.stack(epoch_losses).sum()
-                    )
-                    summed_local_loss.backward()
-                    optim.step()
-                    loss = torch.stack(
-                        [value.detach() for value in epoch_losses]
-                    ).mean()
-                losses.append(loss.detach())
+                good_pos, good_neg = model.stacked_goodness(
+                    x, y, neg, local=job["method"] != "aggregate_bp"
+                )
+                objective, loss = training_losses(
+                    good_pos, good_neg, job["method"], threshold
+                )
+                optim.zero_grad(set_to_none=True)
+                objective.backward()
+                optim.step()
+                losses.append(loss)
                 step += 1
             mean_loss = (
                 float(torch.stack(losses).mean().cpu()) if losses else float("nan")
             )
+            # Decide once: the same answer must save the epoch and end the run.
+            budget_spent = out_of_time()
             record_epoch(epoch, mean_loss)
-            if (
-                max_hours is not None
-                and (max_hours * 3600 - (time.monotonic() - start_time)) < 120
-            ):
+            if budget_spent:
                 status = "pending_budget"
                 break
     except torch.cuda.OutOfMemoryError as e:
@@ -1864,6 +1898,11 @@ def main():
         p.add_argument("--depths")
         p.add_argument("--max-hours", type=float)
         p.add_argument("--resume", action="store_true")
+        p.add_argument(
+            "--share-device",
+            action="store_true",
+            help="run --workers processes on one GPU, deepest networks first",
+        )
         p.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     c = load_config(a.config)
@@ -1924,7 +1963,9 @@ def main():
     cuda_devices = [str(torch.device(d)) for d in devices if str(d).startswith("cuda")]
     if cuda_devices and not torch.cuda.is_available():
         raise SystemExit("CUDA requested but unavailable; refusing silent CPU fallback")
-    if len(cuda_devices) != len(set(cuda_devices)):
+    if a.share_device:
+        jobs = sorted(jobs, key=lambda j: -int(j["depth"]))
+    elif len(cuda_devices) != len(set(cuda_devices)):
         raise SystemExit("parallel CUDA workers must use distinct devices")
     statuses = schedule_jobs(
         jobs, c, a.data_root, a.out, devices, a.max_hours, a.resume

@@ -108,6 +108,7 @@ seed** của một đợt trước khi sang seed kế, nên hết seed 0 của G
 | 6 | G6 CIFAR-100 | 48 + 18 | S7, dòng 2 |
 | 7 | G5 CNN | 36 + 18 | S7, dòng 3 |
 
+- **Máy:** A100, nhiều job chạy cùng lúc trên một GPU; số job do bước `bench` đo và chọn.
 - **Chưa biết số giờ GPU.** Sau khoảng 5 job đầu của G1 đã có đủ 5 độ sâu, lệnh `status` sẽ in giờ ước
   tính cho các đợt MLP. Đọc số đó rồi mới quyết định.
 - **Nếu thiếu giờ, cắt từ dưới lên:** G5, rồi CIFAR-100. Giữ ít nhất một dòng của Table 2. Không cắt seed

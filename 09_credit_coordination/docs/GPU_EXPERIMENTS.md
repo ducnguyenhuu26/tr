@@ -27,11 +27,13 @@ at least one row of H7.
 
 **Recommended entry point:** `scripts/campaign.py` (Colab: `notebooks/colab_campaign.ipynb`) runs all
 stages below in order, resumes, selects LRs and extends a grid once if its best value is at an edge.
-The per-stage commands remain valid.
+It also measures how many
+jobs one GPU should run at once (`bench`) and shares the GPU between them. The per-stage commands remain
+valid; add `--device cuda:0 --workers N --share-device` to share one GPU.
 
 Run ids contain the commit. A G1 already started at `77ea17c` must be finished there; copy the finished
 folder to `ROOT/g1` and its LRs are reused. If G1 has not started, run it from the current commit. G2 and G4 must share one
-commit, because the uniform row of the G4 table is read from G2.
+commit and one GPU type, because the uniform row of the G4 table is read from G2.
 
 ---
 
