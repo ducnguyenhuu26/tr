@@ -1,0 +1,438 @@
+"""Run the pre-registered campaign (docs/SCENARIOS.md) stage by stage, resumably.
+
+  python scripts/campaign.py status --root ROOT
+  python scripts/campaign.py run    --root ROOT --data DATA --max-hours 5
+
+``run`` continues from wherever the previous session stopped. It selects learning
+rates from the finished grids, extends a grid once when the best value sits on its
+edge, and writes the filled configs to ROOT/configs. Main stages run one seed at a
+time, so every completed seed already gives a full figure.
+
+DATA holds cifar10/, cifar100/ and fashion_mnist/ in torchvision layout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PKG = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(PKG), str(PKG / "scripts")]
+
+from credit_coordination.experiments import (  # noqa: E402
+    load_config,
+    make_jobs,
+    plan_jobs,
+    run_id,
+    upstream_commit,
+)
+from select_lr import select  # noqa: E402
+
+# (stage, config, grid stage that supplies its learning rates)
+STAGES = [
+    ("g1", "g1_lr_grid", None),
+    ("g2", "g2_depth_main", "g1"),
+    ("g3", "g3_first_order", "g1"),
+    ("g1b", "g1b_adam_lr_grid", None),
+    ("g4", "g4_geometry", "g1"),
+    ("g4_adam", "g4_adam", "g1b"),
+    ("g6grid_fashion", "g6_fashion_mnist_lr_grid", None),
+    ("g6_fashion", "g6_fashion_mnist", "g6grid_fashion"),
+    ("g6grid_cifar100", "g6_cifar100_lr_grid", None),
+    ("g6_cifar100", "g6_cifar100", "g6grid_cifar100"),
+]
+for _blocks in (4, 8, 16):
+    STAGES += [
+        (f"g5grid_L{_blocks}", f"g5_residual_cnn_lr_grid_L{_blocks}", None),
+        (f"g5_L{_blocks}", f"g5_residual_cnn_L{_blocks}", f"g5grid_L{_blocks}"),
+    ]
+MAX_ATTEMPTS = 2
+
+
+class CampaignStop(RuntimeError):
+    """The campaign needs a decision or a fix from the person running it."""
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def planned_jobs(config_path, commit):
+    config = load_config(config_path)
+    jobs = make_jobs(config)
+    for job in jobs:
+        job["run_id"] = run_id(job, commit, config)
+    return jobs
+
+
+def job_state(out, job, attempts):
+    status = read_json(Path(out) / "runs" / job["run_id"] / "status.json", {})
+    if status.get("status") == "ok":
+        return "ok"
+    if attempts.get(job["run_id"], 0) >= MAX_ATTEMPTS and status.get("status") in (
+        "failed",
+        "oom",
+    ):
+        return "failed"
+    return "pending"
+
+
+def clear_dead_locks(out, booted):
+    """Drop worker locks written before this machine booted.
+
+    The runner tests a lock by PID only. On a new Colab VM the old PID may belong
+    to an unrelated process, and the run would then be skipped silently.
+    """
+    removed = 0
+    for lock in Path(out).glob("runs/*/worker.lock"):
+        if (read_json(lock, {}) or {}).get("started", 0) < booted:
+            lock.unlink()
+            removed += 1
+    return removed
+
+
+def boot_time():
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime"):
+                return float(line.split()[1])
+    except OSError:
+        pass
+    return 0.0
+
+
+def epoch_seconds(root):
+    """Mean seconds per epoch by depth, from the MLP runs finished so far."""
+    samples = {}
+    for path in Path(root).glob("g[1-46]*/**/training.csv"):
+        meta = read_json(path.parent / "config_resolved.json", {}) or {}
+        if meta.get("architecture") or "depth" not in meta:
+            continue
+        with path.open(encoding="utf-8") as f:
+            rows = sorted(csv.DictReader(f), key=lambda r: int(r["epoch"]))
+        for a, b in zip(rows, rows[1:]):
+            gap = float(b["elapsed_sec"]) - float(a["elapsed_sec"])
+            if gap > 0:  # a resumed session restarts the clock
+                samples.setdefault(int(meta["depth"]), []).append(gap)
+    return {d: sum(v) / len(v) for d, v in sorted(samples.items())}
+
+
+def predict_seconds(costs, depth):
+    """Interpolate measured depths; scale linearly outside them. None if unmeasured."""
+    if depth in costs:
+        return costs[depth]
+    if len(costs) < 2:
+        return None
+    known = sorted(costs)
+    low = max([d for d in known if d < depth] or known[:1])
+    high = min([d for d in known if d > depth] or known[-1:])
+    if low == high:
+        low, high = (known[0], known[1]) if depth < known[0] else known[-2:]
+    slope = (costs[high] - costs[low]) / (high - low)
+    return max(0.0, costs[low] + slope * (depth - low))
+
+
+class Campaign:
+    def __init__(self, root, data=None):
+        self.root = Path(root)
+        self.data = Path(data) if data else None
+        self.commit = upstream_commit()
+        self.attempts_path = self.root / "attempts.json"
+        self.attempts = read_json(self.attempts_path, {}) or {}
+
+    # -- configs ---------------------------------------------------------
+    def config_path(self, stage, config, grid):
+        if grid is None:
+            return PKG / "configs" / f"{config}.json"
+        return self.root / "configs" / f"{config}.json"
+
+    def grid_outputs(self, grid):
+        return [self.root / grid, *sorted(self.root.glob(f"{grid}_ext/*"))]
+
+    def foreign_plan(self, stage, config):
+        """Jobs of a grid that was run from another commit, else None."""
+        plan = read_json(self.root / stage / "plan.json")
+        if not plan:
+            return None
+        current = planned_jobs(PKG / "configs" / f"{config}.json", self.commit)
+        ids = {j["run_id"] for j in current}
+        if not ids.isdisjoint(j["run_id"] for j in plan["runs"]):
+            return None
+        return plan["runs"], len(current)
+
+    def adopted(self, stage, config):
+        """A finished grid from another commit is reused: only its LRs are read."""
+        foreign = self.foreign_plan(stage, config)
+        if foreign is None:
+            return False
+        jobs, expected = foreign
+        done = [
+            read_json(self.root / stage / "runs" / j["run_id"] / "status.json", {})
+            for j in jobs
+        ]
+        return len(jobs) == expected and all(
+            d.get("status") in ("ok", "failed", "oom") for d in done
+        )
+
+    def merged_cells(self, grid):
+        cells = {}
+        for out in self.grid_outputs(grid):
+            table, report = select(out, False)
+            for row in report:
+                cell = cells.setdefault(row["cell"], {"grid": set(), "best": None})
+                cell["grid"] |= set(row.get("grid", []))
+                if row["cell"] in table:
+                    key = (row["val_acc"], -row["val_pair_loss"], row["lr"])
+                    cell["best"] = max(filter(None, (cell["best"], key)))
+        return cells
+
+    def edge_cells(self, grid):
+        cells = self.merged_cells(grid)
+        dead = [c for c, v in cells.items() if v["best"] is None]
+        if dead:
+            raise CampaignStop(f"{grid}: no finished run for {dead}")
+        edges = {}
+        for cell, v in cells.items():
+            lr = v["best"][2]
+            if lr >= max(v["grid"]):
+                edges[cell] = [lr * 3, lr * 10]
+            elif lr <= min(v["grid"]):
+                edges[cell] = [lr / 10, lr / 3]
+        return edges
+
+    def resolve_learning_rates(self, config, grid):
+        target = self.root / "configs" / f"{config}.json"
+        if target.exists():
+            return target
+        table = {c: v["best"][2] for c, v in self.merged_cells(grid).items()}
+        value = json.loads((PKG / "configs" / f"{config}.json").read_text())
+        value["lr_table"] = {
+            f"{m}@{d}": table[f"{m}@{d}"]
+            for m in value["methods"]
+            for d in value["depths"]
+        }
+        write_json(target, value)
+        print(f"[lr] {config}: {value['lr_table']}")
+        return target
+
+    # -- execution -------------------------------------------------------
+    def execute(self, config_path, out, deadline, by_seed):
+        """Run pending jobs. Returns True when every job of the stage is terminal."""
+        jobs = planned_jobs(config_path, self.commit)
+        dataset = json.loads(Path(config_path).read_text())["dataset"]
+        clear_dead_locks(out, boot_time())
+        seeds = sorted({j["seed"] for j in jobs}) if by_seed else [None]
+        try:
+            for seed in seeds:
+                for _ in range(MAX_ATTEMPTS):
+                    batch = [
+                        j
+                        for j in jobs
+                        if seed in (None, j["seed"])
+                        and job_state(out, j, self.attempts) == "pending"
+                    ]
+                    if not batch:
+                        break
+                    hours = (deadline - time.time()) / 3600
+                    if hours < 0.1:
+                        return False
+                    self.launch(config_path, out, dataset, batch, hours)
+        finally:
+            # A filtered run rewrites plan.json; restore the full plan, because
+            # learning-rate selection reads the grid from it.
+            plan_quietly(config_path, out)
+        return all(job_state(out, j, self.attempts) != "pending" for j in jobs)
+
+    def launch(self, config_path, out, dataset, batch, hours):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        command = [sys.executable, "-m", "credit_coordination.experiments", "run"]
+        command += ["--config", str(config_path), "--out", str(out)]
+        command += ["--data-root", str(self.data / dataset), "--resume"]
+        command += ["--device", self.device, "--max-hours", f"{hours:.3f}"]
+        command += ["--only-runs", ",".join(j["run_id"] for j in batch)]
+        label = Path(out).relative_to(self.root).as_posix()
+        print(f"[{label}] {len(batch)} jobs, {hours:.1f} h left", flush=True)
+        began, shown = time.time(), 0
+        with (Path(out) / "campaign.log").open("a", encoding="utf-8") as log:
+            child = subprocess.Popen(
+                command, cwd=PKG, stdout=log, stderr=subprocess.STDOUT
+            )
+            try:
+                while child.poll() is None:
+                    time.sleep(self.poll_seconds)
+                    done = sum(job_state(out, j, {}) == "ok" for j in batch)
+                    if done != shown:
+                        shown = done
+                        minutes = (time.time() - began) / 60
+                        print(f"  {done}/{len(batch)} ok, {minutes:.0f} min", flush=True)
+            except BaseException:
+                child.terminate()
+                raise
+        if child.returncode:
+            raise CampaignStop(f"runner failed; see {Path(out) / 'campaign.log'}")
+        for job in batch:
+            status = read_json(Path(out) / "runs" / job["run_id"] / "status.json", {})
+            if status.get("status") in ("failed", "oom"):
+                rid = job["run_id"]
+                self.attempts[rid] = self.attempts.get(rid, 0) + 1
+                print(f"  {rid} {status['status']}: {str(status.get('error'))[:160]}")
+        write_json(self.attempts_path, self.attempts)
+
+    def extend_grid(self, stage, config, deadline):
+        # Finish extensions started earlier: their planned rates already count as
+        # part of the grid, so an unfinished one would hide the edge.
+        prefix = f"{stage}_ext_"
+        for path in sorted((self.root / "configs").glob(f"{prefix}*.json")):
+            out = self.root / f"{stage}_ext" / path.stem[len(prefix) :]
+            if not self.execute(path, out, deadline, by_seed=False):
+                return False
+        for cell, rates in self.edge_cells(stage).items():
+            out = self.root / f"{stage}_ext" / cell.replace("@", "_L")
+            path = self.root / "configs" / f"{stage}_ext_{cell.replace('@', '_L')}.json"
+            if not path.exists():
+                method, depth = cell.split("@")
+                value = json.loads((PKG / "configs" / f"{config}.json").read_text())
+                value.update(methods=[method], depths=[int(depth)], lr_grid=rates)
+                write_json(path, value)
+                print(f"[{stage}] best LR of {cell} is at the grid edge; adding {rates}")
+            if not self.execute(path, out, deadline, by_seed=False):
+                return False
+        left = self.edge_cells(stage)
+        # A cell that was extended is stopped by the new, wider grid.
+        if left:
+            raise CampaignStop(
+                f"{stage}: still at the edge after one extension: {sorted(left)}. "
+                "Decide with the spec (FORMULATION 7) before continuing."
+            )
+        return True
+
+    def run(self, max_hours, until=None, device="cuda:0", poll_seconds=30):
+        self.device, self.poll_seconds = device, poll_seconds
+        self.check_commit()
+        deadline = time.time() + max_hours * 3600
+        for stage, config, grid in STAGES:
+            out = self.root / stage
+            if grid is None:
+                if not self.adopted(stage, config):
+                    self.refuse_mixed_grid(stage, config)
+                    path = self.config_path(stage, config, grid)
+                    if not self.execute(path, out, deadline, by_seed=False):
+                        return self.pause(stage)
+                if not self.extend_grid(stage, config, deadline):
+                    return self.pause(stage)
+            else:
+                path = self.resolve_learning_rates(config, grid)
+                if not self.execute(path, out, deadline, by_seed=True):
+                    return self.pause(stage)
+            print(f"[{stage}] complete", flush=True)
+            if stage == until:
+                break
+        return True
+
+    def pause(self, stage):
+        print(f"Time budget used during {stage}. Run the same command to continue.")
+        return False
+
+    def check_commit(self):
+        path = self.root / "campaign.json"
+        saved = read_json(path)
+        if saved is None:
+            write_json(path, {"commit": self.commit})
+        elif saved["commit"] != self.commit:
+            raise CampaignStop(
+                f"campaign started at {saved['commit'][:7]} but the code is at "
+                f"{self.commit[:7]}. Run ids depend on the commit: check out the "
+                "first one, or use a new --root."
+            )
+
+    def refuse_mixed_grid(self, stage, config):
+        if self.foreign_plan(stage, config) is not None:
+            raise CampaignStop(
+                f"{stage} was started from another commit and is unfinished. "
+                "Finish it there, or move that folder away to start again."
+            )
+
+    # -- reporting -------------------------------------------------------
+    def status(self):
+        costs = epoch_seconds(self.root)
+        print("seconds per epoch by depth:", {d: round(v, 1) for d, v in costs.items()})
+        total = 0.0
+        print(f"{'stage':18}{'ok':>5}{'failed':>8}{'left':>6}{'hours left':>12}")
+        for stage, config, grid in STAGES:
+            path = self.config_path(stage, config, grid)
+            out = self.root / stage
+            if path.exists():
+                jobs = planned_jobs(path, self.commit)
+                if grid is None and self.adopted(stage, config):
+                    jobs = read_json(out / "plan.json")["runs"]
+            else:  # learning rates not selected yet: count jobs only
+                value = json.loads((PKG / "configs" / f"{config}.json").read_text())
+                value.pop("lr_table", None)
+                jobs = [{**j, "run_id": "unselected"} for j in make_jobs(value)]
+            states = [job_state(out, j, self.attempts) for j in jobs]
+            left = [j for j, s in zip(jobs, states) if s == "pending"]
+            hours = None
+            if not any(j.get("architecture") for j in left):
+                parts = [predict_seconds(costs, j["depth"]) for j in left]
+                if None not in parts:
+                    hours = sum(p * j["epochs"] for p, j in zip(parts, left)) / 3600
+                    total += hours
+            shown = "?" if hours is None else f"{hours:.1f}"
+            print(
+                f"{stage:18}{states.count('ok'):>5}{states.count('failed'):>8}"
+                f"{len(left):>6}{shown:>12}"
+            )
+        print(f"measured part of the remaining work: {total:.1f} GPU-hours")
+
+
+def plan_quietly(config_path, out):
+    import contextlib
+    import io
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        plan_jobs(config_path, out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("command", choices=("run", "status"))
+    ap.add_argument("--root", type=Path, required=True)
+    ap.add_argument("--data", type=Path)
+    ap.add_argument("--max-hours", type=float, default=5.0)
+    ap.add_argument("--until", choices=[s[0] for s in STAGES])
+    ap.add_argument("--device", default="cuda:0")
+    a = ap.parse_args()
+    a.root = a.root.resolve()
+    a.data = a.data.resolve() if a.data else None
+    os.chdir(PKG)  # the commit is read from the working directory
+    campaign = Campaign(a.root, a.data)
+    if a.command == "status":
+        campaign.status()
+        return
+    if a.data is None:
+        ap.error("run needs --data")
+    try:
+        campaign.run(a.max_hours, a.until, a.device)
+    except CampaignStop as stop:
+        sys.exit(f"STOP: {stop}")
+
+
+if __name__ == "__main__":
+    main()

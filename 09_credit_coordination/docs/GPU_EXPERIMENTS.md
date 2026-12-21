@@ -25,8 +25,12 @@ GPU hours are deliberately not listed: no T4 wall time has been measured yet. Re
 Priority if compute runs short: G0 → G1 → G2 → G3 → G4 → G6 → G5. Minimum for submission: G1–G4 and
 at least one row of H7.
 
-**G1 stays at commit `77ea17c`.** Run ids contain the commit, so a G1 output directory must be
-finished (or resumed) from that commit. Its selected LRs carry over to v1.2. G2 and G4 must share one
+**Recommended entry point:** `scripts/campaign.py` (Colab: `notebooks/colab_campaign.ipynb`) runs all
+stages below in order, resumes, selects LRs and extends a grid once if its best value is at an edge.
+The per-stage commands remain valid.
+
+Run ids contain the commit. A G1 already started at `77ea17c` must be finished there; copy the finished
+folder to `ROOT/g1` and its LRs are reused. If G1 has not started, run it from the current commit. G2 and G4 must share one
 commit, because the uniform row of the G4 table is read from G2.
 
 ---

@@ -197,6 +197,13 @@ class DecodedCIFARDataset(Dataset):
             image = (image - self.mean) / self.std
         return image, self.targets[index]
 
+    def __getitems__(self, indices):
+        """Batched fetch used by DataLoader; identical values to ``__getitem__``."""
+        images = self.pixels[torch.as_tensor(indices)].to(torch.float32).div_(255.0)
+        if self.mean is not None:
+            images = (images - self.mean) / self.std
+        return [(x, self.targets[i]) for x, i in zip(images.unbind(0), indices)]
+
 
 def cifar_preprocessing(name, *, deeperforward=False):
     """Return the frozen per-channel CIFAR normalization for each adapter."""

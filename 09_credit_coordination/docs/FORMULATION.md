@@ -339,6 +339,10 @@ Refinetti et al. 2021 (alignment dynamics).
   scoped architectures (§6); pre-registered H1–H6; demoted E4/E5/E7.
 - v1.1 (2026-12-20): collaborative arm `direct_ffa`; G1 grid extended to lr = 100; H2 scope.
 - v1.2 (2026-12-21, before any G2 run): §12.
+- v1.2, execution notes (2026-12-21, before any GPU result): G1 may run from a later commit than
+  `77ea17c` if it has not started (same config and data order; batched loading is bit-identical). An
+  edge LR extends that cell once by 3× and 10×. Exploratory LR-robustness reading of G1 (S8 in
+  `SCENARIOS.md`). No arm, hypothesis, threshold or run was changed.
 
 ## 12. Amendment v1.2 (2026-12-21)
 
