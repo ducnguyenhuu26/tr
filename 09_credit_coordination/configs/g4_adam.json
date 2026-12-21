@@ -1,0 +1,67 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION v1.2 / G4b (H3): Adam preconditioning for collaborative FF.",
+  "methods": [
+    "direct_ffa"
+  ],
+  "depths": [
+    16,
+    64
+  ],
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "epochs": 50,
+  "optimizers": [
+    "Adam"
+  ],
+  "block_lr_schedules": [
+    "uniform"
+  ],
+  "lr": 1.0,
+  "lr_table": {
+    "direct_ffa@16@Adam": "FILL_FROM_G1B",
+    "direct_ffa@64@Adam": "FILL_FROM_G1B"
+  },
+  "diagnostic_epochs": [
+    0,
+    1,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "validation_epochs": [
+    0,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ]
+}

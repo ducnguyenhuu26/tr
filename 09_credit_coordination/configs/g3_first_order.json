@@ -9,7 +9,7 @@
   "initial_goodness_target": 128.0,
   "threshold": 2.0,
   "diagnostic_balance_tolerance": 1e-07,
-  "spec": "FORMULATION v1 / G3 (H2): first-order predictiveness. Matched-norm oracle, random and scalar controls, directional curvature.",
+  "spec": "FORMULATION v1.2 / G3 (H2): first-order predictiveness. Matched-norm oracle, random and scalar controls, directional curvature.",
   "methods": [
     "ranking_ffa",
     "direct_ffa",

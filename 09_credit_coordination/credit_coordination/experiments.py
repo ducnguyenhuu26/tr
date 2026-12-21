@@ -8,13 +8,18 @@ from itertools import product
 from torch.utils.data import DataLoader, TensorDataset, Subset, Dataset
 from .models import TheoryResidualMLP
 from .objectives import direct_credit_loss, local_kind_for, pair_loss, threshold_loss
-from .diagnostics import aggregate_diagnostics, preconditioned_cue
+from .diagnostics import (
+    aggregate_diagnostics,
+    cross_rule_diagnostics,
+    preconditioned_cue,
+    residual_transport,
+)
 from .interventions import (
     evaluate_matched_steps,
     metric_interventions,
     gradients_for_task_and_local,
 )
-from .datasets_v2 import DecodedCIFARDataset, cifar_preprocessing
+from .datasets_v2 import MLP_DATASETS, mlp_dataset
 from .cnn_v2 import physical_block_count
 
 
@@ -88,14 +93,19 @@ def load_config(p):
         not c["architectures"] or not set(c["architectures"]).issubset(architecture_set)
     ):
         raise ValueError("architectures contains an unknown/empty adapter list")
-    if c["dataset"] not in {"synthetic", "cifar10", "cifar100", "tiny_imagenet"}:
+    if c["dataset"] not in {
+        "synthetic",
+        "cifar10",
+        "cifar100",
+        "fashion_mnist",
+        "tiny_imagenet",
+    }:
         raise ValueError(f"unknown dataset {c['dataset']}")
-    if c["dataset"] in {"cifar100", "tiny_imagenet"} and not (
-        c.get("architecture") or c.get("architectures")
-    ):
-        raise ValueError(
-            "CIFAR-100 and Tiny ImageNet currently require the CNN architecture adapter"
-        )
+    has_architecture = bool(c.get("architecture") or c.get("architectures"))
+    if c["dataset"] == "tiny_imagenet" and not has_architecture:
+        raise ValueError("Tiny ImageNet requires the CNN architecture adapter")
+    if c["dataset"] == "fashion_mnist" and has_architecture:
+        raise ValueError("Fashion-MNIST is registered for the residual MLP only")
     native = {
         "ce_bp",
         "vanilla_ffa_native",
@@ -569,33 +579,25 @@ def dataset(config, seed):
             va.extend(ix[:n])
             tr.extend(ix[n:])
         return SubsetWithMetadata(ds, tr), SubsetWithMetadata(ds, va)
-    if config["dataset"] != "cifar10":
-        raise ValueError(
-            "implemented dataset is CIFAR-10; attach local extracted CIFAR-10 data"
-        )
+    if config["dataset"] not in MLP_DATASETS:
+        raise ValueError(f"the residual MLP supports {sorted(MLP_DATASETS)}")
     root = config.get("data_root")
     if not root:
         raise ValueError(
-            "set --data-root to a local CIFAR-10 directory; downloads are disabled"
+            "set --data-root to a local dataset directory; downloads are disabled"
         )
-    try:
-        from torchvision.datasets import CIFAR10
-    except Exception as e:
-        raise RuntimeError(f"torchvision CIFAR-10 loader unavailable: {e}") from e
-    train = CIFAR10(root=root, train=True, download=False, transform=None)
+    decoded = mlp_dataset(config["dataset"], root, train=True)
     # Deterministic class-stratified validation split, without touching official test data.
     rng = np.random.default_rng(seed)
-    labels = np.asarray(train.targets)
+    labels = np.asarray(decoded.targets)
     tr = []
     va = []
-    for cls in range(10):
+    for cls in range(MLP_DATASETS[config["dataset"]]):
         idx = np.flatnonzero(labels == cls)
         rng.shuffle(idx)
         n = max(1, int(0.1 * len(idx)))
         va.extend(idx[:n])
         tr.extend(idx[n:])
-    mean, std = cifar_preprocessing("cifar10")
-    decoded = DecodedCIFARDataset(train, mean, std)
     return SubsetWithMetadata(decoded, tr), SubsetWithMetadata(decoded, va)
 
 
@@ -802,6 +804,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     rd.mkdir(parents=True, exist_ok=True)
     ds = dataset(cfg, job["seed"])
     train_ds, val_ds = ds
+    num_classes = MLP_DATASETS.get(cfg["dataset"], 10)
     diag_per_class = int(cfg.get("diagnostic_per_class", 2))
     diagnostic_probe_batches = int(
         cfg.get(
@@ -814,6 +817,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         diag_per_class,
         diagnostic_probe_batches,
         job["seed"] + 101,
+        num_classes,
     )
     diag_indices = diagnostic_bank[0]["indices"]
     diag_ids = diagnostic_bank[0]["sample_ids"]
@@ -837,6 +841,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     model = TheoryResidualMLP(
         job["depth"],
         job["width"],
+        classes=num_classes,
         norm_placement=cfg.get("norm_placement", "post_linear"),
         label_embedding_norm=float(cfg.get("label_embedding_norm", 1.0)),
     ).to(device)
@@ -845,7 +850,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     dy = dy.to(device)
     calibration_per_class = int(cfg.get("calibration_per_class", 1))
     calibration_indices, calibration_ids = stratified_diagnostic_indices(
-        train_ds, calibration_per_class, job["seed"] + 211
+        train_ds, calibration_per_class, job["seed"] + 211, num_classes
     )
     calibration_dl = DataLoader(
         Subset(train_ds, calibration_indices),
@@ -860,7 +865,9 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         model, cx, cy, float(cfg.get("initial_goodness_target", job["width"]))
     )
     diagnostic_generator = torch.Generator().manual_seed(job["seed"] + 919)
-    dneg = uniform_wrong_labels(dy.detach().cpu(), 10, diagnostic_generator).to(device)
+    dneg = uniform_wrong_labels(
+        dy.detach().cpu(), num_classes, diagnostic_generator
+    ).to(device)
     diagnostic_probe_bank = [
         {
             "probe_id": probe_id,
@@ -871,7 +878,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 if probe_id == 0
                 else uniform_wrong_labels(
                     torch.tensor(probe["labels"], dtype=torch.long),
-                    10,
+                    num_classes,
                     diagnostic_generator,
                 ).tolist()
             ),
@@ -881,11 +888,15 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     ]
     validation_generator = torch.Generator().manual_seed(job["seed"] + 1217)
     validation_negatives = uniform_wrong_labels(
-        torch.as_tensor(val_ds.targets, dtype=torch.long), 10, validation_generator
+        torch.as_tensor(val_ds.targets, dtype=torch.long),
+        num_classes,
+        validation_generator,
     )
     with torch.no_grad():
         calibration_negatives = uniform_wrong_labels(
-            cy.detach().cpu(), 10, torch.Generator().manual_seed(job["seed"] + 221)
+            cy.detach().cpu(),
+            num_classes,
+            torch.Generator().manual_seed(job["seed"] + 221),
         ).to(device)
         _, dhp, dhn = model.margins(cx, cy, calibration_negatives)
         threshold = float(
@@ -896,6 +907,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 ]
             ).mean()
         )
+    cross_rule_threshold = threshold  # calibrated for every method, before override
     if job["method"] != "threshold_ffa":
         threshold = float(cfg.get("threshold", threshold))
     lr = float(job["base_lr"]) * (
@@ -913,6 +925,8 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         "lr": lr,
         "base_lr": float(job["base_lr"]),
         "calibrated_threshold": threshold,
+        "cross_rule_threshold": cross_rule_threshold,
+        "classes": num_classes,
         "threshold_calibration_policy": (
             "validation_fit_mean_goodness"
             if job["method"] == "threshold_ffa"
@@ -988,12 +1002,16 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     layer_rows = []
     step_rows = []
     intervention_rows = []
+    rule_rows = []
+    transport_rows = []
     for name, target in (
         ("training.csv", "training"),
         ("credit.csv", "credit"),
         ("layer.csv", "layer"),
         ("steps.csv", "steps"),
         ("interventions.csv", "interventions"),
+        ("rules.csv", "rules"),
+        ("transport.csv", "transport"),
     ):
         existing = rd / name
         if resume and existing.exists():
@@ -1007,6 +1025,10 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 layer_rows = old
             elif target == "steps":
                 step_rows = old
+            elif target == "rules":
+                rule_rows = old
+            elif target == "transport":
+                transport_rows = old
             else:
                 intervention_rows = old
     if resume and ckpt.exists():
@@ -1045,6 +1067,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
 
         def record_epoch(epoch, train_loss):
             nonlocal train_rows, credit_rows, layer_rows, step_rows, intervention_rows
+            nonlocal rule_rows, transport_rows
             if epoch in validation_epochs:
                 val_acc, val_loss, val_n = evaluate_validation(
                     model, val_dl, validation_negatives, device
@@ -1190,6 +1213,32 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                     }
                     for v in diag.layers
                 ]
+                extra = {"run_id": rid, "epoch": epoch, "method": job["method"]}
+                if cfg.get("cross_rule_diagnostics", False):
+                    measured = cross_rule_diagnostics(
+                        model, dx, dy, dneg, cross_rule_threshold
+                    )
+                    worst = max(r["balance_error_scaled"] for r in measured)
+                    if not np.isfinite(worst) or worst > tolerance:
+                        raise RuntimeError(
+                            f"cross-rule balance tolerance failed: {worst} > {tolerance}"
+                        )
+                    rule_rows = [r for r in rule_rows if int(r["epoch"]) != epoch] + [
+                        {**extra, **r} for r in measured
+                    ]
+                probe_count = int(cfg.get("transport_examples", 0))
+                transport_epochs = cfg.get("transport_epochs")
+                if probe_count > 0 and (
+                    transport_epochs is None
+                    or epoch in transport_epochs
+                    or epoch == job["epochs"]
+                ):
+                    # Positive and negative states of the first probe pairs.
+                    tx = torch.cat([dx[:probe_count], dx[:probe_count]])
+                    ty = torch.cat([dy[:probe_count], dneg[:probe_count]])
+                    transport_rows = [
+                        r for r in transport_rows if int(r["epoch"]) != epoch
+                    ] + [{**extra, **r} for r in residual_transport(model, tx, ty)]
                 intervention_epochs = set(
                     int(v)
                     for v in cfg.get("intervention_epochs", [1, 5, job["epochs"]])
@@ -1375,6 +1424,14 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 intervention_rows,
                 ("run_id", "epoch", "treatment"),
             )
+            if rule_rows:
+                atomic_csv(rd / "rules.csv", rule_rows, ("run_id", "epoch", "rule"))
+            if transport_rows:
+                atomic_csv(
+                    rd / "transport.csv",
+                    transport_rows,
+                    ("run_id", "epoch", "layer_id"),
+                )
             atomic_save(
                 {
                     "model": model.state_dict(),
@@ -1398,7 +1455,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
             for x, y in train_dl:
                 x = x.to(device)
                 y = y.to(device)
-                neg = uniform_wrong_labels(y, 10)
+                neg = uniform_wrong_labels(y, num_classes)
                 if job["method"] == "aggregate_bp":
                     margins, _, _ = model.margins(x, y, neg)
                     loss = pair_loss(torch.stack(margins).mean(0))

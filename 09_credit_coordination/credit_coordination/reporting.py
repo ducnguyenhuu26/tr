@@ -252,6 +252,8 @@ def report(input_dir, out_dir):
         ("steps.csv", steps),
         ("interventions.csv", interventions),
         ("spectral.csv", spectral),
+        ("rules.csv", read_rows(src, "rules.csv")),
+        ("transport.csv", read_rows(src, "transport.csv")),
     ):
         if rows:
             fields = list(dict.fromkeys(key for row in rows for key in row))

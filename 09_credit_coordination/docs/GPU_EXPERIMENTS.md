@@ -1,27 +1,33 @@
-# GPU experiment plan — Formulation v1
+# GPU experiment plan — Formulation v1.2
 
-Every run below tests a hypothesis pre-registered in `FORMULATION.md` §7. Run the
+Every run below tests a hypothesis pre-registered in `FORMULATION.md` §7 and §12. Run the
 stages **in order**: each stage produces something the next one reads (LR tables)
 or a gate that must pass. Commands assume the package root
 `09_credit_coordination/`, CIFAR in torchvision layout at `$DATA`, outputs at `$OUT`.
 
-| Stage | Config | Tests | Jobs | Epochs | Rough GPU cost* |
+| Stage | Config | Tests | Jobs | Epochs | Epochs × L (total) |
 |---|---|---|---|---|---|
-| G0 preflight | `gpu_smoke.json` + pytest + verification | plumbing, CUDA resume | 3 | 1 | minutes |
-| G1 LR grid (SGD) | `g1_lr_grid.json` | fairness gate | 160 | 10 | ~2–3 GPU-h |
-| G1b LR grid (Adam) | `g1b_adam_lr_grid.json` | fairness for G4 | 10 | 10 | <1 GPU-h |
-| G2 depth main | `g2_depth_main.json` | **H1, H4, H5** (+H6 exploratory) | 75 | 50 | ~8–12 GPU-h |
-| G3 first order | `g3_first_order.json` | **H2** | 18 | 20 | ~2–3 GPU-h |
-| G4 geometry | `g4_geometry.json` | **H3** | 60 | 50 | ~6–8 GPU-h |
-| G5 grid | `g5_residual_cnn_lr_grid.json` | fairness for G5 | 15 | 15 | ~2 GPU-h |
-| G5 external | `g5_residual_cnn_L{4,8,16}.json` | H1/H3 on conv residual | 27 | 100 | ~10–15 GPU-h |
-| (appendix) native context | `e8_native_baselines.json` | accuracy context only | 18 | 200 | as before |
+| G0 preflight | `gpu_smoke.json` + pytest + verification | plumbing, CUDA resume | 3 | 1 | – |
+| G1 LR grid (SGD) | `g1_lr_grid.json` | fairness gate | 160 | 10 | 39 680 |
+| G1b LR grid (Adam) | `g1b_adam_lr_grid.json` | fairness for G4 | 10 | 10 | 4 000 |
+| G2 depth main | `g2_depth_main.json` | **H1, H3, H4, H5** (+H6) | 100 | 50 | 124 000 |
+| G3 first order | `g3_first_order.json` | **H2** | 27 | 20 | 15 120 |
+| G4 block rates | `g4_geometry.json`, `g4_adam.json` | **H3** | 20 + 10 | 50 | 60 000 |
+| G6 LR grids | `g6_{fashion_mnist,cifar100}_lr_grid.json` | fairness for G6 | 48 each | 10 | 13 440 each |
+| G6 other data | `g6_{fashion_mnist,cifar100}.json` | **H7** | 18 each | 50 | 25 200 each |
+| G5 LR grids | `g5_residual_cnn_lr_grid_L{4,8,16}.json` | fairness for G5 | 12 each | 15 | – |
+| G5 residual CNN | `g5_residual_cnn_L{4,8,16}.json` | **H7** | 6 each | 100 | – |
+| (appendix) native context | `e8_native_baselines.json` | accuracy context only | 18 | 200 | – |
 
-\*Order-of-magnitude for one T4/P100-class GPU, width 128 MLP; measure G1 wall time
-and rescale before booking G2/G4/G5. Use `--workers 2 --devices cuda:0,cuda:1` on Kaggle.
+GPU hours are deliberately not listed: no T4 wall time has been measured yet. Read `runtime_sec` in
+`$OUT/g1/runs.csv` and scale by epochs × L (deep MLP jobs) before booking later stages.
 
-Priority if compute runs short: G0 → G1 → G2 → G3 → G4 → G5. G2 + G3 alone support
-the paper's empirical section; G4 is needed for Thesis 3; G5 is external validity.
+Priority if compute runs short: G0 → G1 → G2 → G3 → G4 → G6 → G5. Minimum for submission: G1–G4 and
+at least one row of H7.
+
+**G1 stays at commit `77ea17c`.** Run ids contain the commit, so a G1 output directory must be
+finished (or resumed) from that commit. Its selected LRs carry over to v1.2. G2 and G4 must share one
+commit, because the uniform row of the G4 table is read from G2.
 
 ---
 
@@ -43,7 +49,7 @@ python -m credit_coordination.experiments run --config configs/g1_lr_grid.json -
 python -m credit_coordination.experiments run --config configs/g1b_adam_lr_grid.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g1b --max-hours 8 --resume
 python scripts/select_lr.py --grid-out $OUT/g1 --target configs/g2_depth_main.json --target configs/g3_first_order.json --write
 python scripts/select_lr.py --grid-out $OUT/g1 --with-optimizer --target configs/g4_geometry.json --write
-python scripts/select_lr.py --grid-out $OUT/g1b --with-optimizer --target configs/g4_geometry.json --write
+python scripts/select_lr.py --grid-out $OUT/g1b --with-optimizer --target configs/g4_adam.json --write
 ```
 Gate: `select_lr.py` exits 0 (no edge LR). On exit 2, extend `lr_grid` on the edge
 side for that method only, rerun those cells, select again. Commit the filled
@@ -58,10 +64,12 @@ python -m credit_coordination.reporting --input $OUT/g2 --out $OUT/g2/report --a
 Analyses (seed = unit, t-intervals):
 - H1: per epoch ∈ {0, 10, 50}, regress `log CUE` on `log L` per seed (ranking FFA); report `γ` mean ± CI.
 - H3 vs H4 (**decides the thesis sentence**): same regression for `CUE_direct` → `γ_direct`. `γ < 0` with `γ_direct ≈ 0` means the depth cost is objective mismatch (the CPU pilot's outcome); `γ_direct < 0` means coordination.
-- H4: `CUE` vs `CUE_direct`, `mismatch_norm_ratio`, ranking vs threshold, per depth.
+- H4: from `rules.csv` at ranking checkpoints, paired per seed: `log(O_rank/O_direct) − log(D_rank/D_direct)`, plus the sign of `X`; threshold rows for context.
+- Conflict: `negative_budget_share` and per-block cosines at L = 64.
+- Transport: `min sigma_min` and share of blocks with `norm_condition_holds = False` from `transport.csv`.
 - H5: total `ELC` vs `CUE` across `L` at epochs 10 and 50.
 - Always: `B/O, Q/O, V/O, X/O` stacked by depth; `layer_cos_min`, `frac_layers_negative_cos`; reference validity `min‖p_j‖/max‖p_j‖`.
-- Context: final validation accuracy and `T` for all three methods.
+- Context: final validation accuracy and `T` for all four arms.
 
 ## G3 — first-order predictiveness (H2)
 
@@ -72,23 +80,36 @@ Analyses: from `steps.csv`, ratio of actual task reduction raw-local / matched-n
 oracle at each `alpha_multiplier`; compare to `CUE` and to `CUE² κ_u/κ_g`. Random and
 global-scalar directions are the negative/positive controls.
 
-## G4 — geometry vs scalar schedules vs preconditioning (H3)
+## G4 — block learning rates and Adam (H3)
 
 ```bash
 python -m credit_coordination.experiments run --config configs/g4_geometry.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g4 --max-hours 8 --resume
+python -m credit_coordination.experiments run --config configs/g4_adam.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g4_adam --max-hours 8 --resume
 ```
-Analyses: 2 depths × {SGD, Adam} × {uniform, increasing, decreasing} (budget-matched,
-unit RMS multipliers). Report CUE, `preconditioned_CUE` (Adam), `V/O`, final `T` and
-accuracy. H3 supported if schedule effects on CUE are smaller than the 16 → 64 depth
-effect and `V/O < 0` persists under every schedule.
+Analyses: collaborative FF, L = 16 and 64: uniform (from G2), increasing, decreasing (unit-RMS
+multipliers), Adam. Report CUE, `preconditioned_CUE` (Adam), `V/O`, accuracy. Rule: §12.5, H3.
 
-## G5 — external validity on a convolutional residual network
+## G6 — other data, same network (H7)
+
+`$DATA/<name>` must hold the torchvision layout (`FashionMNIST/raw/…`, `cifar-100-python/…`).
 
 ```bash
-python -m credit_coordination.experiments run --config configs/g5_residual_cnn_lr_grid.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g5grid --max-hours 8 --resume
-python scripts/select_lr.py --grid-out $OUT/g5grid --target configs/g5_residual_cnn_L4.json --target configs/g5_residual_cnn_L8.json --target configs/g5_residual_cnn_L16.json --write
-# the grid is run at 8 blocks; select_lr fills method@8 — copy those values to @4 and @16 keys by hand and note it in the commit
-for L in 4 8 16; do python -m credit_coordination.experiments run --config configs/g5_residual_cnn_L$L.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g5_L$L --max-hours 8 --resume; done
+for D in fashion_mnist cifar100; do
+  python -m credit_coordination.experiments run --config configs/g6_${D}_lr_grid.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/$D --out $OUT/g6grid_$D --max-hours 8 --resume
+  python scripts/select_lr.py --grid-out $OUT/g6grid_$D --target configs/g6_$D.json --write
+  python -m credit_coordination.experiments run --config configs/g6_$D.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/$D --out $OUT/g6_$D --max-hours 8 --resume
+done
+```
+Check that `select_lr.py` exits 0 and commit the filled config before the main run of each dataset.
+
+## G5 — convolutional residual network (H7)
+
+```bash
+for L in 4 8 16; do
+  python -m credit_coordination.experiments run --config configs/g5_residual_cnn_lr_grid_L$L.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g5grid_L$L --max-hours 8 --resume
+  python scripts/select_lr.py --grid-out $OUT/g5grid_L$L --target configs/g5_residual_cnn_L$L.json --write
+  python -m credit_coordination.experiments run --config configs/g5_residual_cnn_L$L.json --devices cuda:0,cuda:1 --workers 2 --data-root $DATA/cifar10 --out $OUT/g5_L$L --max-hours 8 --resume
+done
 ```
 
 ## Final held-out evaluation (once, after all analyses are written)
@@ -100,5 +121,5 @@ python -m credit_coordination.final_evaluation --checkpoint $OUT/g2/runs/RUN_ID/
 ## What to bring back
 
 Zip each `$OUT/g*` (the reporting `--archive` does this). The minimal set for writing:
-`runs.csv`, every `runs/*/credit.csv`, `layer.csv`, `training.csv`, `steps.csv`,
+`runs.csv`, every `runs/*/credit.csv`, `layer.csv`, `training.csv`, `steps.csv`, `rules.csv`, `transport.csv`,
 `config_resolved.json`, and the `report/` folders.

@@ -40,6 +40,7 @@ _COORDINATION_KEYS = (
     "mismatch_norm_ratio",
     "layer_cos_min",
     "frac_layers_negative_cos",
+    "negative_budget_share",
 )
 
 

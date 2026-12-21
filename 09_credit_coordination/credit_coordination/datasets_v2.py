@@ -207,6 +207,43 @@ def cifar_preprocessing(name, *, deeperforward=False):
     return (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
 
 
+class _ArrayBase:
+    """Minimal ``data``/``targets`` holder accepted by ``DecodedCIFARDataset``."""
+
+    def __init__(self, data, targets):
+        self.data = data
+        self.targets = [int(v) for v in targets]
+        self.sample_ids = list(range(len(self.targets)))
+
+
+MLP_DATASETS = {"cifar10": 10, "cifar100": 100, "fashion_mnist": 10}
+
+
+def mlp_dataset(name, root, train=True):
+    """Normalized 3x32x32 dataset for the residual MLP (spec v1.2).
+
+    Fashion-MNIST is zero-padded to 32x32 and repeated over three channels, so
+    every testbed uses the same fixed input dimension.
+    """
+    if name not in MLP_DATASETS:
+        raise ValueError(f"the residual MLP supports {sorted(MLP_DATASETS)}")
+    if name != "fashion_mnist":
+        mean, std = cifar_preprocessing(name)
+        return DecodedCIFARDataset(torchvision_cifar(name, root, train), mean, std)
+    if not root:
+        raise ValueError(
+            "data root is required; real data are never replaced by synthetic samples"
+        )
+    from torchvision.datasets import FashionMNIST
+
+    base = FashionMNIST(root=root, train=bool(train), download=False)
+    pixels = np.pad(np.asarray(base.data), ((0, 0), (2, 2), (2, 2)))
+    pixels = np.repeat(pixels[..., None], 3, axis=-1)
+    return DecodedCIFARDataset(
+        _ArrayBase(pixels, base.targets), (0.2860,) * 3, (0.3530,) * 3
+    )
+
+
 def torchvision_cifar(name, root, train=True):
     """Build CIFAR datasets without downloading; held-out access is explicit."""
     if name not in ("cifar10", "cifar100"):

@@ -3,8 +3,9 @@
 **Paper title (frozen 2026-12-20):** *Where Does Local Credit Go? Coordination versus
 Objective Mismatch in Deep Forward-Forward Networks*
 
-Status: **FROZEN v1.1 (2026-12-20; v1 2026-12-19)** for the IJCAI 2027 submission. Changing anything in
-§1–§6 requires a version bump and a note in §10. Experiments (§7, `GPU_EXPERIMENTS.md`)
+Status: **FROZEN v1.2 (2026-12-21; v1.1 2026-12-20; v1 2026-12-19)** for the IJCAI 2027 submission.
+**§12 is the v1.2 amendment and takes precedence wherever it differs from §1–§9.** Changing anything in
+§1–§6 requires a version bump and a note in §11. Experiments (§7, `GPU_EXPERIMENTS.md`)
 may only add runs that this document already names.
 
 Source of truth for the mathematics: this file. Source of truth for the numbers:
@@ -289,7 +290,7 @@ Quick-run findings (width 64, 10 epochs, 2 seeds; full-run numbers in
     so that L = 64 is not edge-selected. Above the optimum, accuracy is flat: on
     the direct arm, lr ≥ 3 is within 0.5 pt of best at every L ≥ 8. Tuning is cheap.
 
-**Methods lock v1.1 (2026-12-20).** The arm set is final:
+**Methods lock v1.1 (2026-12-20; thesis sentence superseded by §12.1).** The arm set is final:
 1. ranking FFA (primary local rule);
 2. direct-credit / all-layer collaborative FFA (𝒳 = 0 intervention, after Lorberbom et al.);
 3. threshold FFA (H4);
@@ -336,3 +337,68 @@ Refinetti et al. 2021 (alignment dynamics).
 - v1 (2026-12-19): notation fixes (§3); added CUE_direct, mismatch ratio, conflict
   summary, preconditioned CUE; tent profile and Conj-A/B; corrected T3 narrative;
   scoped architectures (§6); pre-registered H1–H6; demoted E4/E5/E7.
+- v1.1 (2026-12-20): collaborative arm `direct_ffa`; G1 grid extended to lr = 100; H2 scope.
+- v1.2 (2026-12-21, before any G2 run): §12.
+
+## 12. Amendment v1.2 (2026-12-21)
+
+Written before any G2–G6 result exists. G1 (validation accuracy only) is unaffected and stays
+pinned at commit `77ea17c`. The arms, architecture and training protocol of v1.1 are unchanged.
+Section 6 of the paper follows `EXPERIMENT_DESIGN.md`.
+
+### 12.1 Corrected thesis sentence
+The v1.1 sentence ("loses credit mainly through mismatch") is withdrawn. On C8 (digits, ranking
+checkpoints, epoch 30) `𝒳 > 0`: the local pair weights *raise* `𝒟`, but raise `Ω` more. Ratios
+ranking / collaborative at L = 2, 4, 8, 16, 32: `𝒟` 1.12, 1.26, 1.45, 1.34, 1.38; `Ω` 1.17, 1.53,
+2.16, 2.32, 2.47. The candidate sentence, conditional on G2, is:
+*"Local pair weights spend a larger update budget without a proportional gain in descent; the
+deficit that remains under collaboration is coordination."*
+Never write that mismatch "removes" or "loses" descent unless `𝒳 < 0` is measured.
+
+### 12.2 Theory status (replaces the matching rows of §5)
+| Statement | Status |
+|---|---|
+| Conflict-free homogeneous profiles satisfy `CUE ≥ 1/(2√L)`, with matching order (old Conj-B) | **Proved** (paper Thm. 2) |
+| Worst case `CUE ≥ (1/2L)√(2L/(L+1))` (C1) | Proved (paper Thm. 1) |
+| Positive block rates restoring a common metric exist iff `range(M_j) ⊆ range(M_{j+1})` for all j | Proved (paper Thm. 3) |
+| Conj-A (exact homogeneous infimum) | Open; not claimed in the paper |
+
+Thms. 1–2 assume a **common metric**. They are benchmarks for trained networks, not bounds on them.
+
+### 12.3 Assumption 1
+The proofs use only that every `F_j = I + A_j/L` is invertible; `‖A_j‖₂ < L` is sufficient, not
+necessary. One-seed pilot: the norm condition holds at initialization (max ≈ 3.2) but fails after
+training in 38–100 % of blocks at L = 4, 8 and 0–12 % at L = 16. The working assumption is therefore
+**"F_j is invertible for every j"**. The four-term computation needs no inverse and stays exact; only
+reading `𝒱` as metric variation needs it.
+
+### 12.4 New measurements
+| File / key | Definition | Where |
+|---|---|---|
+| `rules.csv` | `D, O, CUE, B, Q, V, X`, conflict summary for **all three** local rules at every diagnostic checkpoint of every arm, on probe 0. `B, Q, V` are shared, so row differences are paired. Threshold uses the goodness threshold calibrated at initialization. | G2, G4, G6 |
+| `transport.csv` | per block: `sigma_min`, `sigma_max` of `F_j`, `jacobian_norm_max = max_i ‖A_{j,i}‖₂`, `norm_condition_holds` | epochs 0, 10, 50; 8 probe pairs (16 states) |
+| `negative_budget_share` | `Σ_{b_jᵀg_j<0} ‖b_j‖‖g_j‖ / Σ_j ‖b_j‖‖g_j‖` | every diagnostic row |
+
+`transport.csv` samples 16 states, so its `sigma_min` is an *upper* bound on the minibatch value: it
+can reveal a failure of invertibility but cannot certify its absence. Report it as measured.
+Both files are MLP-only; the residual CNN reports `CUE`, `CUE_direct`, the four terms and
+`negative_budget_share`.
+
+### 12.5 Decision rules (added or changed)
+| H | Rule |
+|---|---|
+| **H3** (G4 part) | Collaborative FF only (`𝒳 = 0` isolates coordination), L ∈ {16, 64}: SGD {uniform, increasing, decreasing} and Adam uniform. Supported if the range of CUE over SGD schedules is smaller than the L = 16 → 64 change of CUE. The table describes three schedules on realized profiles; it neither proves nor refutes Thm. 3, which concerns all profiles. |
+| **H4** | At ranking checkpoints, per seed, `δ = log(Ω_rank/Ω_direct) − log(𝒟_rank/𝒟_direct)`, epoch 50. Supported at a given L if the 95 % t-interval of `δ` lies above 0. The sign of `𝒳` decides the wording (§12.1). |
+| **Conflict** | If the mean `negative_budget_share` at epoch 50 is ≥ 0.05, opposing blocks are material and the reference curve is Thm. 1; below 0.05 it is Thm. 2. |
+| **Transport** | If any `sigma_min < 1e-3`, `𝒱` at that checkpoint is reported as an accounting term, not as metric variation. |
+| **H7** external validity | For each of Fashion-MNIST MLP, CIFAR-100 MLP, CIFAR-10 residual CNN (3 seeds): the sign of the H4 effect at the largest L, and the sign of `γ` for ranking FF. Replicated only if both signs match G2. Failures are reported in the same table. |
+| **No depth effect** | If the CI of `γ_ep50` includes 0, the depth claim is dropped (H1 rule, unchanged). |
+
+### 12.6 Runs
+- G4: 30 new jobs (`g4_geometry.json` 20, `g4_adam.json` 10); the uniform SGD row is taken from G2
+  and must therefore come from the same commit and LR table. G1b: collaborative arm only.
+- G5: {ranking, collaborative}, one LR grid **per depth** (the best LR grows with L); LRs are no
+  longer copied from 8 blocks to 4 and 16.
+- G6 (new): Fashion-MNIST and CIFAR-100, residual MLP, {ranking, collaborative} × L ∈ {4, 16, 64}
+  × 3 seeds × 50 epochs, each with its own LR grid. Fashion-MNIST is zero-padded to 32×32 and repeated
+  over three channels, so the network is unchanged. CIFAR-100 uses 2 probe pairs per class (200 pairs).

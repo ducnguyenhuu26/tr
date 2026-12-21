@@ -9,10 +9,9 @@
   "initial_goodness_target": 128.0,
   "threshold": 2.0,
   "diagnostic_balance_tolerance": 1e-07,
-  "spec": "FORMULATION v1 / G1b: Adam LR grid for the G4 geometry study.",
+  "spec": "FORMULATION v1.2 / G1b: Adam LR grid for G4 (collaborative FF only).",
   "methods": [
-    "direct_ffa",
-    "ranking_ffa"
+    "direct_ffa"
   ],
   "depths": [
     16,

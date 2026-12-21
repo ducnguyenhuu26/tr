@@ -46,6 +46,7 @@ class BalanceResult:
     mismatch_norm_ratio: float | None = None
     layer_cos_min: float | None = None
     frac_layers_negative_cos: float | None = None
+    negative_budget_share: float | None = None
 
     def coordination_fields(self) -> dict:
         """Report-ready extras: e=0 counterfactual CUE and per-layer conflict summary."""
@@ -55,6 +56,7 @@ class BalanceResult:
             "mismatch_norm_ratio": self.mismatch_norm_ratio,
             "layer_cos_min": self.layer_cos_min,
             "frac_layers_negative_cos": self.frac_layers_negative_cos,
+            "negative_budget_share": self.negative_budget_share,
         }
 
 
@@ -155,6 +157,17 @@ def balance_from_gradients(
         layer_cos_min=min(cosines) if cosines else None,
         frac_layers_negative_cos=(
             sum(c < 0 for c in cosines) / len(cosines) if cosines else None
+        ),
+        # Share of the budget held by blocks that oppose the task (spec v1.2, RQ4).
+        negative_budget_share=(
+            sum(
+                float(a * b)
+                for dot, a, b in zip(dots, norms_p, norms_g)
+                if float(dot) < 0
+            )
+            / float(O)
+            if valid
+            else None
         ),
     )
     return result

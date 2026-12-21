@@ -3,6 +3,7 @@ import math
 import json
 from typing import Sequence
 import torch
+import torch.nn.functional as F
 from .balance import balance_from_gradients
 from .objectives import direct_credit_loss, pair_loss, pair_residual, threshold_loss
 
@@ -333,6 +334,84 @@ def aggregate_diagnostics(
         return result
     finally:
         model.train(was_training)
+
+
+CROSS_RULES = {
+    "ranking_ffa": "ranking",
+    "direct_ffa": "direct",
+    "threshold_ffa": "threshold",
+}
+
+
+def cross_rule_diagnostics(model, x, y_pos, y_neg, threshold) -> list[dict]:
+    """Evaluate every local rule at one state and minibatch (spec v1.2).
+
+    The task gradient, and hence B, Q and V, is shared by all rows; only the
+    local gradient changes. Differences of D between rows are therefore paired.
+    """
+    rows = []
+    for rule, kind in CROSS_RULES.items():
+        diag = aggregate_diagnostics(
+            model,
+            x,
+            y_pos,
+            y_neg,
+            local_kind=kind,
+            threshold=threshold,
+            gradient_kind="actual_local",
+            goodness_pairs=0,
+        )
+        rows.append(
+            {
+                "rule": rule,
+                **{k: getattr(diag, k) for k in ("D", "O", "CUE", "B", "Q", "V", "X")},
+                **diag.coordination_fields(),
+                "ELC_per_layer": diag.ELC_per_layer,
+                "balance_error_scaled": diag.balance_error_scaled,
+            }
+        )
+    return rows
+
+
+@torch.no_grad()
+def residual_transport(model, x, labels) -> list[dict]:
+    """Extreme singular values of F_j = I + A_j/L for ``TheoryResidualMLP``.
+
+    A_j acts on each example separately, so the stacked Jacobian is block
+    diagonal and its extremes are extremes over examples. With a subset of the
+    minibatch, ``sigma_min`` is an upper bound and ``jacobian_norm_max`` a lower
+    bound for the full minibatch.
+    """
+    depth = model.depth
+    states = [model.stem(x.flatten(1)) + model.label(labels)]
+    states += model.forward_chain(x, labels)[:-1]
+    rows = []
+    for j, (norm, block, h) in enumerate(zip(model.norms, model.blocks, states)):
+        # One backward pass on a batch replicated once per output coordinate.
+        count, width = h.shape
+        with torch.enable_grad():
+            v = h.detach().repeat_interleave(width, 0).requires_grad_(True)
+            if model.norm_placement == "post_linear":
+                out = F.gelu(norm(block(v)))
+            else:
+                out = F.gelu(block(norm(v)))
+            cotangents = torch.eye(width, dtype=h.dtype, device=h.device)
+            (jac,) = torch.autograd.grad(out, v, cotangents.repeat(count, 1))
+        jac = jac.view(count, width, width).double().cpu()
+        step = torch.eye(jac.shape[-1], dtype=jac.dtype) + jac / depth
+        sigma = torch.linalg.svdvals(step)
+        norm_max = float(torch.linalg.svdvals(jac)[:, 0].max())
+        rows.append(
+            {
+                "layer_id": j + 1,
+                "sigma_min": float(sigma[:, -1].min()),
+                "sigma_max": float(sigma[:, 0].max()),
+                "jacobian_norm_max": norm_max,
+                "norm_condition_holds": norm_max < depth,
+                "transport_examples": len(h),
+            }
+        )
+    return rows
 
 
 def grouped_cnn_diagnostics(

@@ -16,6 +16,8 @@ from .datasets_v2 import (
     torchvision_cifar,
     DecodedCIFARDataset,
     cifar_preprocessing,
+    mlp_dataset,
+    MLP_DATASETS,
 )
 from .experiments import (
     config_hash,
@@ -256,7 +258,9 @@ def evaluate(
         name = "cifar10_deeperforward"
     elif is_sgr or is_mlp:
         name = cfg["dataset"]
-        if name in ("cifar10", "cifar100"):
+        if is_mlp and name == "fashion_mnist":
+            ds = mlp_dataset(name, data_root, train=False)
+        elif name in ("cifar10", "cifar100"):
             base = torchvision_cifar(name, data_root, train=False)
             if is_sgr:
                 mean = (
@@ -271,12 +275,7 @@ def evaluate(
                 )
                 ds = DecodedCIFARDataset(base, mean, std)
             else:
-                if name != "cifar10":
-                    raise ValueError(
-                        "the registered MLP adapter supports CIFAR-10 only"
-                    )
-                mean, std = cifar_preprocessing("cifar10")
-                ds = DecodedCIFARDataset(base, mean, std)
+                ds = DecodedCIFARDataset(base, *cifar_preprocessing(name))
         elif name == "tiny_imagenet" and is_sgr:
             ds = TinyImageNetDataset(data_root, split="heldout", expected_classes=200)
         else:
@@ -316,7 +315,7 @@ def evaluate(
         else:
             from .models import TheoryResidualMLP
 
-            classes = int(cfg.get("classes", 10))
+            classes = MLP_DATASETS.get(name, 10)
             model = TheoryResidualMLP(
                 depth=int(cfg["depth"]),
                 width=int(cfg["width"]),

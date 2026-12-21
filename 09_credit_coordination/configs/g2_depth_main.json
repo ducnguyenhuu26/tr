@@ -9,7 +9,7 @@
   "initial_goodness_target": 128.0,
   "threshold": 2.0,
   "diagnostic_balance_tolerance": 1e-07,
-  "spec": "FORMULATION v1 / G2 (H1, H4, H5): main depth study. Confirmatory; 5 seeds; LR from G1 table.",
+  "spec": "FORMULATION v1.2 / G2 (H1, H3-H5): main depth study. Confirmatory; 5 seeds; LR from G1 table; every rule measured at every checkpoint.",
   "methods": [
     "ranking_ffa",
     "direct_ffa",
@@ -61,5 +61,12 @@
     50
   ],
   "diagnostic_per_class": 10,
-  "goodness_gram_pairs": 4
+  "goodness_gram_pairs": 4,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ]
 }

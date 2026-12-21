@@ -1,0 +1,38 @@
+{
+  "spec": "FORMULATION v1.2 / G5 LR grid, residual CNN, 8 blocks. One grid per depth because the best LR grows with L.",
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "methods": [
+    "ranking_ffa",
+    "direct_ffa"
+  ],
+  "architecture": "residual_cnn",
+  "residual_blocks": 8,
+  "depths": [
+    8
+  ],
+  "seeds": [
+    0
+  ],
+  "epochs": 15,
+  "width": 128,
+  "width_multiplier": 1.0,
+  "batch_size": 128,
+  "lr": 1.0,
+  "diagnostic_epochs": [
+    0,
+    15
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "lr_grid": [
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0
+  ]
+}

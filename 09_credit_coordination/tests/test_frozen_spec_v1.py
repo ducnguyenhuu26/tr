@@ -9,6 +9,7 @@ import torch
 from credit_coordination.diagnostics import preconditioned_cue
 from credit_coordination.experiments import (
     block_lr_multipliers,
+    load_config,
     make_jobs,
     run_id,
 )
@@ -100,12 +101,30 @@ def test_preconditioned_cue_matches_manual_adam_direction():
 
 
 def test_gpu_configs_with_placeholders_refuse_to_plan():
-    for name in ("g2_depth_main", "g3_first_order", "g4_geometry"):
+    for name in (
+        "g2_depth_main",
+        "g3_first_order",
+        "g4_geometry",
+        "g4_adam",
+        "g5_residual_cnn_L16",
+        "g6_fashion_mnist",
+        "g6_cifar100",
+    ):
         c = json.loads((CONFIGS / f"{name}.json").read_text())
         with pytest.raises(ValueError, match="placeholder"):
             make_jobs(c)
-    for name in ("g1_lr_grid", "g1b_adam_lr_grid", "g5_residual_cnn_lr_grid"):
-        assert make_jobs(json.loads((CONFIGS / f"{name}.json").read_text()))
+    counts = {
+        "g1_lr_grid": 160,
+        "g1b_adam_lr_grid": 10,
+        "g5_residual_cnn_lr_grid_L4": 12,
+        "g5_residual_cnn_lr_grid_L8": 12,
+        "g5_residual_cnn_lr_grid_L16": 12,
+        "g6_fashion_mnist_lr_grid": 48,
+        "g6_cifar100_lr_grid": 48,
+    }
+    for name, count in counts.items():
+        jobs = make_jobs(load_config(CONFIGS / f"{name}.json"))
+        assert len(jobs) == count, name
 
 
 def test_direct_ffa_gradient_is_exactly_direct_credit():

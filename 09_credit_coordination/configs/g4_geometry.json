@@ -9,10 +9,9 @@
   "initial_goodness_target": 128.0,
   "threshold": 2.0,
   "diagnostic_balance_tolerance": 1e-07,
-  "spec": "FORMULATION v1 / G4 (H3): real per-block scalar LR schedules and Adam preconditioning. LR keys need method@depth@optimizer. direct_ffa first: with X = 0 it isolates the coordination channel.",
+  "spec": "FORMULATION v1.2 / G4a (H3): per-block scalar LR schedules for collaborative FF (X = 0). The uniform SGD row is the matching G2 run.",
   "methods": [
-    "direct_ffa",
-    "ranking_ffa"
+    "direct_ffa"
   ],
   "depths": [
     16,
@@ -27,24 +26,16 @@
   ],
   "epochs": 50,
   "optimizers": [
-    "SGD",
-    "Adam"
+    "SGD"
   ],
   "block_lr_schedules": [
-    "uniform",
     "increasing",
     "decreasing"
   ],
   "lr": 1.0,
   "lr_table": {
-    "ranking_ffa@16@SGD": "FILL_FROM_G1",
-    "ranking_ffa@64@SGD": "FILL_FROM_G1",
-    "ranking_ffa@16@Adam": "FILL_FROM_G1B",
-    "ranking_ffa@64@Adam": "FILL_FROM_G1B",
     "direct_ffa@16@SGD": "FILL_FROM_G1",
-    "direct_ffa@16@Adam": "FILL_FROM_G1B",
-    "direct_ffa@64@SGD": "FILL_FROM_G1",
-    "direct_ffa@64@Adam": "FILL_FROM_G1B"
+    "direct_ffa@64@SGD": "FILL_FROM_G1"
   },
   "diagnostic_epochs": [
     0,
@@ -66,5 +57,12 @@
     50
   ],
   "diagnostic_per_class": 10,
-  "goodness_gram_pairs": 0
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ]
 }
