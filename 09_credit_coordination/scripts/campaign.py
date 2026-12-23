@@ -4,6 +4,8 @@
   python scripts/campaign.py status --root ROOT
   python scripts/campaign.py run    --root ROOT --data DATA --max-hours 5
 
+Add ``--plan followup`` (and a new ROOT) for the follow-up study of FORMULATION 13.
+
 ``run`` continues from wherever the previous session stopped. It selects learning
 rates from the finished grids, extends a grid once when the best value sits on its
 edge, and writes the filled configs to ROOT/configs. Main stages run one seed at a
@@ -57,12 +59,32 @@ for _blocks in (4, 8, 16):
         (f"g5grid_L{_blocks}", f"g5_residual_cnn_lr_grid_L{_blocks}", None),
         (f"g5_L{_blocks}", f"g5_residual_cnn_L{_blocks}", f"g5grid_L{_blocks}"),
     ]
+FIXED = "fixed"  # the config already holds its learning rates
+# Follow-up study (FORMULATION 13). Each family has its own grid, so one that stops
+# at a grid edge does not hold up the others.
+FOLLOWUP = [
+    ("s1grid_sqrt", "s1_sqrt_lr_grid", None),
+    ("s1_sqrt", "s1_sqrt", "s1grid_sqrt"),
+    ("s1grid_inv", "s1_inv_lr_grid", None),
+    ("s1_inv", "s1_inv", "s1grid_inv"),
+    ("s1grid_none", "s1_none_lr_grid", None),
+    ("s1_none", "s1_none", "s1grid_none"),
+    ("s2_fashion", "s2_fashion_seeds", FIXED),
+    ("s2_cifar100", "s2_cifar100_seeds", FIXED),
+    ("s3grid_width", "s3_width_lr_grid", None),
+    ("s3_width", "s3_width", "s3grid_width"),
+]
+PLANS = {"main": STAGES, "followup": FOLLOWUP}
 MAX_ATTEMPTS = 2
 MPS_DIR = "/tmp/ff-mps"
 
 
 class CampaignStop(RuntimeError):
     """The campaign needs a decision or a fix from the person running it."""
+
+
+class GridEdge(CampaignStop):
+    """The best learning rate is still at the edge of an extended grid."""
 
 
 def read_json(path, default=None):
@@ -127,7 +149,7 @@ def boot_time():
 def epoch_seconds(root):
     """Mean seconds per epoch by depth, from the MLP runs finished so far."""
     samples = {}
-    for path in Path(root).glob("g[1-46]*/**/training.csv"):
+    for path in Path(root).glob("[gs][1-46]*/**/training.csv"):
         meta = read_json(path.parent / "config_resolved.json", {}) or {}
         if meta.get("architecture") or "depth" not in meta:
             continue
@@ -229,7 +251,8 @@ def machine(device):
 
 
 class Campaign:
-    def __init__(self, root, data=None):
+    def __init__(self, root, data=None, plan="main"):
+        self.plan = plan
         self.root = Path(root)
         self.data = Path(data) if data else None
         self.workers, self.mps = 1, False
@@ -239,7 +262,7 @@ class Campaign:
 
     # -- configs ---------------------------------------------------------
     def config_path(self, stage, config, grid):
-        if grid is None:
+        if grid in (None, FIXED):
             return PKG / "configs" / f"{config}.json"
         return self.root / "configs" / f"{config}.json"
 
@@ -439,7 +462,7 @@ class Campaign:
         left = self.edge_cells(stage)
         # A cell that was extended is stopped by the new, wider grid.
         if left:
-            raise CampaignStop(
+            raise GridEdge(
                 f"{stage}: still at the edge after one extension: {sorted(left)}. "
                 "Decide with the spec (FORMULATION 7) before continuing."
             )
@@ -449,18 +472,34 @@ class Campaign:
         self.device, self.poll_seconds = device, poll_seconds
         self.check_commit()
         deadline = time.time() + max_hours * 3600
-        for stage, config, grid in STAGES:
+        stopped = {}
+        for stage, config, grid in PLANS[self.plan]:
             out = self.root / stage
+            if grid in stopped:
+                print(f"[{stage}] skipped: its grid {grid} stopped", flush=True)
+                continue
             if grid is None:
                 if not self.adopted(stage, config):
                     self.refuse_mixed_grid(stage, config)
                     path = self.config_path(stage, config, grid)
                     if not self.execute(path, out, deadline, by_seed=False):
                         return self.pause(stage)
-                if not self.extend_grid(stage, config, deadline):
+                try:
+                    finished = self.extend_grid(stage, config, deadline)
+                except GridEdge as stop:
+                    if self.plan == "main":
+                        raise
+                    stopped[stage] = str(stop)
+                    print(f"STOP for this family only: {stop}", flush=True)
+                    continue
+                if not finished:
                     return self.pause(stage)
             else:
-                path = self.resolve_learning_rates(config, grid)
+                path = (
+                    self.config_path(stage, config, grid)
+                    if grid == FIXED
+                    else self.resolve_learning_rates(config, grid)
+                )
                 if not self.execute(path, out, deadline, by_seed=True):
                     return self.pause(stage)
             print(f"[{stage}] complete", flush=True)
@@ -499,7 +538,7 @@ class Campaign:
         print("seconds per epoch by depth:", {d: round(v, 1) for d, v in costs.items()})
         total = 0.0
         print(f"{'stage':18}{'ok':>5}{'failed':>8}{'left':>6}{'hours left':>12}")
-        for stage, config, grid in STAGES:
+        for stage, config, grid in PLANS[self.plan]:
             path = self.config_path(stage, config, grid)
             out = self.root / stage
             if path.exists():
@@ -541,14 +580,15 @@ def main():
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--data", type=Path)
     ap.add_argument("--max-hours", type=float, default=5.0)
-    ap.add_argument("--until", choices=[s[0] for s in STAGES])
+    ap.add_argument("--plan", choices=sorted(PLANS), default="main")
+    ap.add_argument("--until", choices=[s[0] for p in PLANS.values() for s in p])
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--workers", default="auto", help="jobs at once, or auto")
     a = ap.parse_args()
     a.root = a.root.resolve()
     a.data = a.data.resolve() if a.data else None
     os.chdir(PKG)  # the commit is read from the working directory
-    campaign = Campaign(a.root, a.data)
+    campaign = Campaign(a.root, a.data, a.plan)
     if a.command == "status":
         campaign.status()
         return

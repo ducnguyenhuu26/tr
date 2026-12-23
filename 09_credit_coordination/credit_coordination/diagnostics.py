@@ -398,7 +398,7 @@ def residual_transport(model, x, labels) -> list[dict]:
             cotangents = torch.eye(width, dtype=h.dtype, device=h.device)
             (jac,) = torch.autograd.grad(out, v, cotangents.repeat(count, 1))
         jac = jac.view(count, width, width).double().cpu()
-        step = torch.eye(jac.shape[-1], dtype=jac.dtype) + jac / depth
+        step = torch.eye(jac.shape[-1], dtype=jac.dtype) + jac / model.residual_divisor
         sigma = torch.linalg.svdvals(step)
         norm_max = float(torch.linalg.svdvals(jac)[:, 0].max())
         rows.append(
@@ -407,7 +407,7 @@ def residual_transport(model, x, labels) -> list[dict]:
                 "sigma_min": float(sigma[:, -1].min()),
                 "sigma_max": float(sigma[:, 0].max()),
                 "jacobian_norm_max": norm_max,
-                "norm_condition_holds": norm_max < depth,
+                "norm_condition_holds": norm_max < model.residual_divisor,
                 "transport_examples": len(h),
             }
         )

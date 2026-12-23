@@ -16,6 +16,7 @@ class TheoryResidualMLP(nn.Module):
         eps: float = 1e-5,
         norm_placement: str = "post_linear",
         label_embedding_norm: float = 1.0,
+        residual_exponent: float = 1.0,
     ):
         super().__init__()
         if depth < 1 or width < 2:
@@ -25,6 +26,11 @@ class TheoryResidualMLP(nn.Module):
         if label_embedding_norm <= 0:
             raise ValueError("label_embedding_norm must be positive")
         self.depth, self.width, self.eps = depth, width, eps
+        # Branches are divided by L**exponent; 1 is the inverse-depth scaling of the paper.
+        self.residual_exponent = float(residual_exponent)
+        self.residual_divisor = (
+            depth if residual_exponent == 1 else depth**self.residual_exponent
+        )
         self.norm_placement = norm_placement
         self.label_embedding_norm = float(label_embedding_norm)
         self.stem = nn.Linear(input_dim, width)
@@ -55,7 +61,7 @@ class TheoryResidualMLP(nn.Module):
                 branch = F.gelu(norm(block(source)))
             else:
                 branch = F.gelu(block(norm(source)))
-            h = source + branch / self.depth
+            h = source + branch / self.residual_divisor
             outs.append(h)
         return outs
 
@@ -80,17 +86,17 @@ class TheoryResidualMLP(nn.Module):
                 for norm, block in zip(self.norms, self.blocks):
                     sources.append(h)
                     z = norm(block(h)) if post else block(norm(h))
-                    h = h + F.gelu(z) / self.depth
+                    h = h + F.gelu(z) / self.residual_divisor
             source = torch.stack(sources)
             weight = torch.stack([block.weight for block in self.blocks]).mT
             norm = self.norms[0]  # affine-free and identical in every block
             z = norm(source @ weight) if post else norm(source) @ weight
-            states = source + F.gelu(z) / self.depth
+            states = source + F.gelu(z) / self.residual_divisor
         else:
             outs = []
             for norm, block in zip(self.norms, self.blocks):
                 z = norm(block(h)) if post else block(norm(h))
-                h = h + F.gelu(z) / self.depth
+                h = h + F.gelu(z) / self.residual_divisor
                 outs.append(h)
             states = torch.stack(outs)
         good = self.goodness(states)
@@ -134,7 +140,7 @@ class TheoryResidualMLP(nn.Module):
             score_sum = hidden.new_zeros(hidden.shape[0])
             for norm, block in zip(self.norms, self.blocks):
                 branch = F.gelu(norm(block(hidden)))
-                hidden = hidden + branch / self.depth
+                hidden = hidden + branch / self.residual_divisor
                 score_sum.add_(self.goodness(hidden))
             scores.append((score_sum / self.depth).reshape(x.shape[0], -1))
         return torch.cat(scores, dim=1)

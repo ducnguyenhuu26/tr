@@ -408,3 +408,39 @@ Both files are MLP-only; the residual CNN reports `CUE`, `CUE_direct`, the four 
 - G6 (new): Fashion-MNIST and CIFAR-100, residual MLP, {ranking, collaborative} × L ∈ {4, 16, 64}
   × 3 seeds × 50 epochs, each with its own LR grid. Fashion-MNIST is zero-padded to 32×32 and repeated
   over three channels, so the network is unchanged. CIFAR-100 uses 2 probe pairs per class (200 pairs).
+
+## 13. Follow-up study (2026-12-23, exploratory)
+
+Written after the results of §7 and §12 were seen and before any run below. In the paper these
+results are labelled as a follow-up. The rules of §7 and §12.5 and their outcomes do not change.
+
+A CPU pilot was also seen before the rules below were written (sklearn digits, width 64, 10 epochs, two
+seeds, L ∈ {4, 32}, LR ∈ {0.03, 0.3, 3}). Collaborative CUE at L = 32 and LR 3 was 0.91 for `a = 1`,
+0.74–0.81 for `a = 1/2` and 0.61–0.62 for `a = 0`; at L = 4 it was 0.86–0.94 for all three. No block
+opposed the task, and accuracy did not follow CUE. The direction of S1 is thus expected, not blind.
+
+**Question.** In every main run each branch is divided by `L`. Collaborative CUE then hardly moves with
+depth. Is that a property of coordination, or of the scaling?
+
+- **S1, residual scaling.** Branches are divided by `L^a`, `a ∈ {1, 1/2, 0}` (`residual_exponent`).
+  {ranking, collaborative, BP} × L ∈ {4, 16, 64} × 5 seeds × 50 epochs, one LR grid per `a`.
+  Goodness is calibrated on the state entering block 1 (`goodness_calibration_scope: input`), because
+  the branches alone can exceed a target over all blocks when `a < 1`. The arm `a = 1` is therefore run
+  again and is the control. `a = 0` leaves the regime of the depth limit in §2.
+- **S2, more seeds.** Fashion-MNIST and CIFAR-100, seeds 3–6 with the LRs already selected in G6.
+  Pooled with seeds 0–2 this gives seven seeds. Both the three-seed and the pooled result are reported.
+- **S3, width.** Width 512, three seeds, one LR grid.
+- **Test accuracy.** `scripts/evaluate_test.py`, once, for the G2 and G6 checkpoints.
+
+**Reading rules** (t intervals over seeds, epoch 50):
+
+| Outcome | Condition |
+|---|---|
+| Coordination limits depth without inverse-depth scaling | Slope of `log CUE` on `log L` for the collaborative arm at `a = 1/2` is below 0, and below the slope at `a = 1` on the same seeds; both intervals exclude 0. |
+| Coordination stays mild | The same slope at `a = 1/2` has an interval inside (−0.05, 0.05). |
+| Inconclusive | Anything else. |
+| Coordination costs accuracy | At L = 64, BP minus collaborative accuracy has an interval above 0. |
+
+`a = 0` is read by the same rules and reported whatever it shows. If CUE ≤ 0 in some seed the slope is
+undefined and CUE itself is reported. If an LR stays at a grid edge after one extension, that family
+stops and the others continue. Diverged runs are counted and reported.

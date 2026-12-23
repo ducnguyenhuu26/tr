@@ -324,6 +324,9 @@ def evaluate(
                 eps=float(cfg.get("eps", 1e-5)),
                 norm_placement=cfg.get("norm_placement", "post_linear"),
                 label_embedding_norm=float(cfg.get("label_embedding_norm", 1.0)),
+                residual_exponent=float(
+                    (cfg.get("experiment_config") or cfg).get("residual_exponent", 1.0)
+                ),
             )
             model.load_state_dict(state["model"])
         model = model.to(dev)

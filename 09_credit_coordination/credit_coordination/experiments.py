@@ -526,14 +526,27 @@ def stratified_diagnostic_bank(
 
 
 @torch.no_grad()
-def calibrate_initial_goodness(model, x, labels, target_mean: float):
-    """Scale fixed stem/label inputs to a declared mean goodness target before epoch zero."""
+def calibrate_initial_goodness(model, x, labels, target_mean: float, scope="blocks"):
+    """Scale the fixed stem to a declared mean goodness target before epoch zero.
+
+    ``scope="blocks"`` targets the mean over all blocks. ``scope="input"`` targets the
+    state entering block 1. Networks without inverse-depth scaling need the latter:
+    their branches alone can exceed any fixed target over all blocks.
+    """
+    if scope not in ("blocks", "input"):
+        raise ValueError(f"unknown goodness calibration scope: {scope}")
+
+    def states():
+        if scope == "input":
+            return [model.stem(x.flatten(1)) + model.label(labels)]
+        return model.forward_chain(x, labels)
+
     if target_mean <= 0:
         raise ValueError("initial goodness target must be positive")
     factors = []
     before = None
     for _ in range(32):
-        acts = model.forward_chain(x, labels)
+        acts = states()
         mean = float(torch.stack([model.goodness(h).mean() for h in acts]).mean())
         if before is None:
             before = mean
@@ -546,7 +559,7 @@ def calibrate_initial_goodness(model, x, labels, target_mean: float):
         # Keep normalized label embeddings fixed; calibrate only the data stem.
         model.stem.weight.mul_(factor)
         model.stem.bias.mul_(factor)
-    acts = model.forward_chain(x, labels)
+    acts = states()
     after = float(torch.stack([model.goodness(h).mean() for h in acts]).mean())
     norms = torch.linalg.vector_norm(model.label.weight.detach(), dim=1).cpu().tolist()
     if abs(after - target_mean) > max(1e-5, 1e-4 * target_mean):
@@ -895,6 +908,7 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
         classes=num_classes,
         norm_placement=cfg.get("norm_placement", "post_linear"),
         label_embedding_norm=float(cfg.get("label_embedding_norm", 1.0)),
+        residual_exponent=float(cfg.get("residual_exponent", 1.0)),
     ).to(device)
     dx, dy = next(iter(diag_dl))
     dx = dx.to(device)
@@ -913,7 +927,11 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
     cx = cx.to(device)
     cy = cy.to(device)
     calibration = calibrate_initial_goodness(
-        model, cx, cy, float(cfg.get("initial_goodness_target", job["width"]))
+        model,
+        cx,
+        cy,
+        float(cfg.get("initial_goodness_target", job["width"])),
+        cfg.get("goodness_calibration_scope", "blocks"),
     )
     diagnostic_generator = torch.Generator().manual_seed(job["seed"] + 919)
     dneg = uniform_wrong_labels(
