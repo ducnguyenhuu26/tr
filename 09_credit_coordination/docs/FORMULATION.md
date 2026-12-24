@@ -500,3 +500,73 @@ Comparison read first, collaborative minus ranking at L = 64, in points:
 On G2 aggregate BP is ahead of collaborative FF by 0.4 to 0.7 points on test, with intervals that exclude 0 at
 L = 8, 16 and 32. On validation no depth resolved this difference. The paper reports the test values.
 Tables: `docs/experiment_design/make_test_tables.py`.
+
+## 15. Larger depth (2026-12-24)
+
+Written after the results of §7, §13 and §14 were seen, including the test split, and before any run below.
+This study measures utilization only. The test split is not opened again, and no accuracy of these runs is
+used as evidence for the paper.
+
+**Why.** One power law over L ∈ {4, 16, 64} hides a change of slope. For collaborative FF the local slope of
+`log CUE` on `log L` is (95% t, five seeds):
+
+| Data | `a` | 4 → 16 | 16 → 64 |
+|---|---|---|---|
+| CIFAR-10 | 1 | −0.014 ± 0.008 | 0.000 ± 0.005 |
+| Fashion-MNIST | 1 | −0.033 ± 0.019 | −0.008 ± 0.016 |
+| CIFAR-100 | 1 | −0.054 ± 0.023 | −0.017 ± 0.008 |
+| CIFAR-10 | 1/2 | −0.068 ± 0.007 | −0.049 ± 0.021 |
+| Fashion-MNIST | 1/2 | −0.134 ± 0.039 | −0.072 ± 0.046 |
+| CIFAR-100 | 1/2 | −0.112 ± 0.010 | −0.019 ± 0.032 |
+
+On CIFAR-100 the difference between the two scalings is absent after L = 16 (0.002 ± 0.026). Depth 4 is also
+where Assumption 1 fails most often. The question is what happens beyond L = 64.
+
+**Prediction (proposition).** Let t_j = (j−1)/L and let the pairs (a_j, Φ_j) be independent across blocks, with
+a law that depends only on t_j, E a_j = α(t_j), E[Φ_j Φ_jᵀ a_j] = ν(t_j), and E‖a_j‖² and E[‖Φ_j‖⁴ ‖a_j‖²] bounded
+uniformly in j and L. For
+S(t) = ∫_t^1 α, suppose α, ν and ω(t, s) = E[‖Φ_jᵀ s‖ ‖Φ_jᵀ a_j‖] at t_j = t are continuous. Then, in probability,
+
+  D_L → D_∞ = ∫ S(t)ᵀ ν(t) dt,  Ω_L → Ω_∞ = ∫ ω(t, S(t)) dt,
+
+so CUE_L → D_∞ / Ω_∞ whenever Ω_∞ > 0. Deterministic smooth profiles are the special case without noise.
+
+*Proof.* S_j = L⁻¹ Σ_{k≥j} a_k has mean L⁻¹ Σ_{k≥j} α(t_k), which converges to S(t_j) uniformly in j by
+continuity. Its deviation from the mean is a sum of independent centred terms of variance O(L⁻²), so by Doob's
+inequality max_j ‖S_j − S(t_j)‖ → 0 in L². Now D_L = L⁻¹ Σ_j S_jᵀ M_j a_j and
+Ω_L = L⁻¹ Σ_j ‖Φ_jᵀ S_j‖ ‖Φ_jᵀ a_j‖. Replacing S_j by S(t_j) changes either sum by at most
+max_j ‖S_j − S(t_j)‖ · L⁻¹ Σ_j ‖Φ_j‖² ‖a_j‖, whose second factor is bounded in expectation. What remains are averages of
+independent terms with bounded second moments, whose means are Riemann sums of the two integrals. ∎
+
+With D_∞ > 0 the slope of `log CUE` tends to zero, so no power law with nonzero slope can hold for all L.
+The independence is an idealization: training couples the blocks, and with `a = 1` it is a hypothesis that trained
+networks approach such profiles. For `a < 1` the transport P_j need not stay bounded, so nothing is predicted.
+
+**Runs (R3).** S1 and R1 with `a ∈ {1, 1/2}` on three data sets, ranking and collaborative FF, L ∈ {64, 128, 256},
+seeds 0–9, 50 epochs. The rate is the one already selected at L = 64 and is the same at every depth, so there
+is no new selection and depth is not confounded with the rate. L = 64 is run again to have all depths from one commit;
+seeds 0–4 at L = 64 repeat earlier networks. One ranking rate (CIFAR-100, `a = 1/2`) is 100, at the upper end of
+its first grid. Diverged runs are counted and reported.
+
+**Reading rules.** Epoch 50, probe 0. s is the least-squares slope of `log CUE` on `log L` over L = 64, 128, 256
+in one seed, for collaborative FF, with a 95% t interval over seeds.
+
+| Reading | Condition, per data set and `a` |
+|---|---|
+| Levels off | Interval of s inside (−0.03, 0.03). Quadrupling depth then changes CUE by about 4% at most. |
+| Keeps declining | Interval of s below 0 and not inside (−0.03, 0.03). |
+| Unresolved | Anything else. |
+
+- **P1.** `a = 1` levels off on each data set. This is the prediction above. If a data set keeps declining, the paper says that
+  the depth limit does not describe it at these depths.
+- **P2.** The slope at `a = 1/2` is below the slope at `a = 1` on the same seeds, with an interval that excludes 0.
+  Where this holds and `a = 1/2` keeps declining, the paper keeps "coordination declines with depth". Where it does
+  not, the paper says that weaker scaling lowers utilization but does not make it decline further with depth.
+- **P3.** The same slope for shared weights on the ranking checkpoints is reported beside P1 and P2 without a rule.
+- If CUE ≤ 0 in some seed the slope is undefined; that family is then unresolved and CUE is reported.
+
+**Probe size.** `scripts/measure_probe_size.py` measures the same checkpoints on 100 and on 1000 validation pairs.
+Reported whatever it shows. The conclusion on a family is called sensitive to the probe if its reading above
+changes between the two sizes.
+
+Tables: `docs/experiment_design/make_deep_tables.py`, written before the runs.

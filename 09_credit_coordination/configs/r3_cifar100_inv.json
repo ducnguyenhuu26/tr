@@ -1,0 +1,77 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar100",
+  "data_split": "official CIFAR-100 train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION 15 / R3: r1_cifar100_inv at L = 64, 128, 256, with the learning rates selected there at L = 64 used at every depth. No new selection.",
+  "methods": [
+    "ranking_ffa",
+    "direct_ffa"
+  ],
+  "depths": [
+    64,
+    128,
+    256
+  ],
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "epochs": 50,
+  "lr": 1.0,
+  "lr_table": {
+    "ranking_ffa@64": 3.0,
+    "ranking_ffa@128": 3.0,
+    "ranking_ffa@256": 3.0,
+    "direct_ffa@64": 10.0,
+    "direct_ffa@128": 10.0,
+    "direct_ffa@256": 10.0
+  },
+  "diagnostic_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "validation_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ],
+  "residual_exponent": 1.0,
+  "goodness_calibration_scope": "input"
+}

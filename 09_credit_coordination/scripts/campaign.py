@@ -5,7 +5,8 @@
   python scripts/campaign.py run    --root ROOT --data DATA --max-hours 5
 
 Add ``--plan followup`` (and a new ROOT) for the follow-up study of FORMULATION 13,
-``--plan confirm`` (and another new ROOT) for the runs of FORMULATION 14.
+``--plan confirm`` (and another new ROOT) for the runs of FORMULATION 14, and
+``--plan deep`` (and another new ROOT) for the larger depths of FORMULATION 15.
 
 ``run`` continues from wherever the previous session stopped. It selects learning
 rates from the finished grids, extends a grid once when the best value sits on its
@@ -85,7 +86,13 @@ for _data in ("fashion", "cifar100"):
             (f"r1_{_name}", f"r1_{_name}", f"r1grid_{_name}"),
         ]
 CONFIRM.append(("r2_width", "r2_width_seeds", FIXED))
-PLANS = {"main": STAGES, "followup": FOLLOWUP, "confirm": CONFIRM}
+# Larger depth at the rates already selected for L = 64 (FORMULATION 15).
+DEEP = [
+    (f"r3_{_data}_{_scale}", f"r3_{_data}_{_scale}", FIXED)
+    for _data in ("cifar100", "cifar10", "fashion")
+    for _scale in ("sqrt", "inv")
+]
+PLANS = {"main": STAGES, "followup": FOLLOWUP, "confirm": CONFIRM, "deep": DEEP}
 MAX_ATTEMPTS = 2
 MPS_DIR = "/tmp/ff-mps"
 
@@ -511,7 +518,8 @@ class Campaign:
                     if grid == FIXED
                     else self.resolve_learning_rates(config, grid)
                 )
-                if not self.execute(path, out, deadline, by_seed=True):
+                # One seed of the deep plan is too few jobs to fill a GPU.
+                if not self.execute(path, out, deadline, by_seed=self.plan != "deep"):
                     return self.pause(stage)
             print(f"[{stage}] complete", flush=True)
             if stage == until:
