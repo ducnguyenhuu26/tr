@@ -1,0 +1,54 @@
+main depth study L=4 n=5 | thr \ms{25.6}{0.3} & rank \ms{45.3}{0.3} & coll \ms{45.7}{0.3} & bp \ms{46.1}{0.6} | val 25.7 45.3 45.6 46.2 | coll-rank 0.39 ±0.27 (val 0.34 ±0.54) | bp-coll 0.45 ±0.59 (val 0.56 ±0.77)
+main depth study L=8 n=5 | thr \ms{24.6}{0.6} & rank \ms{45.0}{0.3} & coll \ms{45.9}{0.3} & bp \ms{46.6}{0.2} | val 24.7 45.2 46.2 46.6 | coll-rank 0.94 ±0.58 (val 0.96 ±0.25) | bp-coll 0.66 ±0.37 (val 0.47 ±0.81)
+main depth study L=16 n=5 | thr \ms{24.1}{0.6} & rank \ms{44.8}{0.4} & coll \ms{46.1}{0.4} & bp \ms{46.6}{0.5} | val 24.3 45.0 46.5 46.5 | coll-rank 1.33 ±0.49 (val 1.49 ±0.76) | bp-coll 0.44 ±0.40 (val 0.07 ±0.62)
+main depth study L=32 n=5 | thr \ms{23.9}{0.5} & rank \ms{44.6}{0.3} & coll \ms{46.2}{0.3} & bp \ms{46.7}{0.4} | val 24.0 44.9 46.3 46.7 | coll-rank 1.62 ±0.23 (val 1.47 ±0.45) | bp-coll 0.55 ±0.36 (val 0.33 ±0.68)
+main depth study L=64 n=5 | thr \ms{23.7}{0.5} & rank \ms{44.3}{0.3} & coll \ms{46.1}{0.2} & bp \ms{46.7}{0.5} | val 23.8 44.7 46.3 46.6 | coll-rank 1.79 ±0.52 (val 1.56 ±0.54) | bp-coll 0.60 ±0.68 (val 0.25 ±0.53)
+CIFAR-10 kappa=1 L=4 n=5 | rank \ms{45.1}{0.3} & coll \ms{45.3}{0.5} & bp \ms{46.0}{0.6} | val 45.3 45.9 46.0 | coll-rank 0.24 ±0.51 (val 0.62 ±0.45) | bp-coll 0.72 ±0.40 (val 0.06 ±0.73)
+CIFAR-10 kappa=1 L=16 n=5 | rank \ms{44.6}{0.4} & coll \ms{46.0}{0.2} & bp \ms{46.4}{0.4} | val 44.9 46.2 46.5 | coll-rank 1.49 ±0.62 (val 1.28 ±0.64) | bp-coll 0.39 ±0.51 (val 0.30 ±0.56)
+CIFAR-10 kappa=1 L=64 n=5 | rank \ms{44.2}{0.3} & coll \ms{46.1}{0.2} & bp \ms{46.6}{0.5} | val 44.6 46.2 46.6 | coll-rank 1.92 ±0.52 (val 1.68 ±0.53) | bp-coll 0.54 ±0.56 (val 0.38 ±0.86)
+CIFAR-10 kappa=1/2 L=4 n=5 | rank \ms{45.8}{0.4} & coll \ms{45.8}{0.8} & bp \ms{46.3}{0.6} | val 45.8 46.2 46.6 | coll-rank -0.05 ±1.11 (val 0.42 ±0.91) | bp-coll 0.53 ±0.72 (val 0.38 ±0.67)
+CIFAR-10 kappa=1/2 L=16 n=5 | rank \ms{46.3}{0.4} & coll \ms{46.7}{0.4} & bp \ms{46.8}{0.5} | val 46.4 47.0 47.3 | coll-rank 0.34 ±0.33 (val 0.56 ±1.41) | bp-coll 0.10 ±0.61 (val 0.26 ±1.03)
+CIFAR-10 kappa=1/2 L=64 n=5 | rank \ms{46.1}{0.7} & coll \ms{46.7}{0.8} & bp \ms{47.4}{0.8} | val 46.5 46.8 47.6 | coll-rank 0.61 ±0.71 (val 0.34 ±0.89) | bp-coll 0.67 ±0.56 (val 0.80 ±0.73)
+CIFAR-10 kappa=0 L=4 n=5 | rank \ms{45.4}{0.6} & coll \ms{44.7}{0.8} & bp \ms{45.3}{0.5} | val 45.5 44.9 45.4 | coll-rank -0.73 ±0.86 (val -0.56 ±0.45) | bp-coll 0.65 ±0.93 (val 0.48 ±1.40)
+CIFAR-10 kappa=0 L=16 n=5 | rank \ms{43.9}{0.7} & coll \ms{44.1}{0.4} & bp \ms{44.3}{0.6} | val 44.6 44.1 44.4 | coll-rank 0.18 ±0.77 (val -0.55 ±0.36) | bp-coll 0.15 ±0.61 (val 0.26 ±1.34)
+CIFAR-10 kappa=0 L=64 n=5 | rank \ms{41.6}{0.9} & coll \ms{41.7}{1.0} & bp \ms{41.8}{1.0} | val 41.4 42.4 41.8 | coll-rank 0.08 ±1.11 (val 0.90 ±1.51) | bp-coll 0.06 ±0.52 (val -0.60 ±0.93)
+Fashion-MNIST, 7 seeds L=4 n=7 | rank \ms{85.3}{0.5} & coll \ms{85.8}{0.6} | val 86.5 86.9 | coll-rank 0.49 ±0.25 (val 0.44 ±0.38)
+Fashion-MNIST, 7 seeds L=16 n=7 | rank \ms{85.0}{0.4} & coll \ms{85.8}{0.5} | val 85.9 86.8 | coll-rank 0.77 ±0.23 (val 0.85 ±0.31)
+Fashion-MNIST, 7 seeds L=64 n=7 | rank \ms{84.9}{0.5} & coll \ms{85.9}{0.5} | val 86.0 87.0 | coll-rank 1.03 ±0.12 (val 1.01 ±0.24)
+  gain, seeds 0-2: 0.61 ±1.01 & 0.55 ±0.21 & 1.06 ±0.20
+  gain, seeds 3-6: 0.40 ±0.18 & 0.93 ±0.32 & 1.00 ±0.25
+CIFAR-100, 7 seeds L=4 n=7 | rank \ms{10.6}{0.5} & coll \ms{11.1}{0.4} | val 10.8 11.1 | coll-rank 0.49 ±0.17 (val 0.35 ±0.37)
+CIFAR-100, 7 seeds L=16 n=7 | rank \ms{9.7}{0.3} & coll \ms{10.3}{0.4} | val 9.8 10.5 | coll-rank 0.64 ±0.25 (val 0.71 ±0.27)
+CIFAR-100, 7 seeds L=64 n=7 | rank \ms{9.4}{0.2} & coll \ms{10.2}{0.2} | val 9.4 10.3 | coll-rank 0.81 ±0.18 (val 0.88 ±0.30)
+  gain, seeds 0-2: 0.54 ±0.69 & 0.49 ±0.60 & 0.73 ±0.62
+  gain, seeds 3-6: 0.45 ±0.14 & 0.74 ±0.44 & 0.86 ±0.24
+width 512, 7 seeds L=4 n=7 | rank \ms{51.7}{0.5} & coll \ms{52.1}{0.5} & bp \ms{52.3}{0.5} | val 51.8 52.2 52.5 | coll-rank 0.40 ±0.38 (val 0.39 ±0.62) | bp-coll 0.19 ±0.47 (val 0.30 ±0.35)
+width 512, 7 seeds L=16 n=7 | rank \ms{52.2}{0.5} & coll \ms{52.6}{0.6} & bp \ms{52.6}{0.3} | val 52.8 53.3 53.3 | coll-rank 0.45 ±0.40 (val 0.51 ±0.56) | bp-coll 0.02 ±0.55 (val 0.00 ±0.68)
+width 512, 7 seeds L=64 n=7 | rank \ms{52.1}{0.6} & coll \ms{52.9}{0.6} & bp \ms{53.1}{0.4} | val 52.5 53.7 53.5 | coll-rank 0.82 ±0.42 (val 1.24 ±0.50) | bp-coll 0.19 ±0.72 (val -0.23 ±0.47)
+  gain, seeds 0-2: 0.28 ±0.40 & 0.65 ±1.60 & 1.10 ±0.97
+  gain, seeds 3-6: 0.49 ±0.86 & 0.31 ±0.27 & 0.60 ±0.64
+CNN L=4 n=3 | rank \ms{22.8}{0.8} & coll \ms{21.9}{0.5} | val 22.6 21.7 | coll-rank -0.90 ±3.10 (val -0.84 ±2.72)
+CNN L=8 n=3 | rank \ms{23.3}{0.6} & coll \ms{21.7}{0.6} | val 23.4 21.5 | coll-rank -1.61 ±1.37 (val -1.99 ±1.72)
+Fashion-MNIST kappa=1 L=4 n=5 | rank \ms{85.5}{0.4} & coll \ms{85.9}{0.5} & bp \ms{85.9}{0.8} | val 86.4 86.9 87.0 | coll-rank 0.36 ±0.25 (val 0.48 ±0.84) | bp-coll 0.02 ±0.53 (val 0.08 ±0.53)
+Fashion-MNIST kappa=1 L=16 n=5 | rank \ms{85.0}{0.5} & coll \ms{85.8}{0.5} & bp \ms{86.0}{0.4} | val 86.1 86.7 86.9 | coll-rank 0.82 ±0.33 (val 0.69 ±0.30) | bp-coll 0.20 ±0.26 (val 0.13 ±0.55)
+Fashion-MNIST kappa=1 L=64 n=5 | rank \ms{84.9}{0.5} & coll \ms{86.0}{0.4} & bp \ms{86.0}{0.4} | val 85.9 87.0 87.0 | coll-rank 1.01 ±0.22 (val 1.01 ±0.43) | bp-coll 0.07 ±0.25 (val 0.08 ±0.19)
+Fashion-MNIST kappa=1/2 L=4 n=5 | rank \ms{85.6}{0.4} & coll \ms{85.9}{0.2} & bp \ms{86.0}{0.4} | val 86.6 87.0 87.0 | coll-rank 0.39 ±0.27 (val 0.43 ±0.66) | bp-coll 0.02 ±0.23 (val 0.04 ±0.55)
+Fashion-MNIST kappa=1/2 L=16 n=5 | rank \ms{85.5}{0.4} & coll \ms{86.1}{0.4} & bp \ms{86.7}{0.3} | val 86.7 87.1 87.6 | coll-rank 0.58 ±0.32 (val 0.35 ±0.55) | bp-coll 0.59 ±0.47 (val 0.54 ±0.41)
+Fashion-MNIST kappa=1/2 L=64 n=5 | rank \ms{85.8}{0.5} & coll \ms{86.0}{0.3} & bp \ms{86.9}{0.3} | val 86.7 87.1 87.8 | coll-rank 0.25 ±0.32 (val 0.34 ±0.71) | bp-coll 0.88 ±0.18 (val 0.70 ±0.59)
+CIFAR-100 kappa=1 L=4 n=5 | rank \ms{10.2}{0.4} & coll \ms{10.7}{0.3} & bp \ms{11.8}{0.1} | val 10.4 10.9 12.1 | coll-rank 0.53 ±0.17 (val 0.42 ±0.18) | bp-coll 1.06 ±0.38 (val 1.21 ±0.34)
+CIFAR-100 kappa=1 L=16 n=5 | rank \ms{9.5}{0.3} & coll \ms{10.0}{0.3} & bp \ms{11.5}{0.6} | val 9.5 10.1 11.7 | coll-rank 0.53 ±0.35 (val 0.65 ±0.35) | bp-coll 1.51 ±0.83 (val 1.58 ±0.49)
+CIFAR-100 kappa=1 L=64 n=5 | rank \ms{9.3}{0.3} & coll \ms{10.0}{0.2} & bp \ms{11.5}{0.4} | val 9.1 9.9 11.5 | coll-rank 0.71 ±0.14 (val 0.80 ±0.22) | bp-coll 1.50 ±0.41 (val 1.52 ±0.60)
+CIFAR-100 kappa=1/2 L=4 n=5 | rank \ms{12.4}{0.2} & coll \ms{12.6}{0.6} & bp \ms{14.1}{0.3} | val 12.5 12.8 14.2 | coll-rank 0.17 ±0.52 (val 0.26 ±0.63) | bp-coll 1.46 ±0.35 (val 1.45 ±0.41)
+CIFAR-100 kappa=1/2 L=16 n=5 | rank \ms{13.1}{0.3} & coll \ms{13.7}{0.3} & bp \ms{15.9}{0.4} | val 13.3 14.1 15.9 | coll-rank 0.62 ±0.40 (val 0.80 ±0.64) | bp-coll 2.23 ±0.33 (val 1.80 ±0.95)
+CIFAR-100 kappa=1/2 L=64 n=5 | rank \ms{13.0}{0.1} & coll \ms{15.0}{0.6} & bp \ms{16.7}{0.2} | val 13.5 15.0 16.5 | coll-rank 2.01 ±0.64 (val 1.42 ±0.66) | bp-coll 1.70 ±0.46 (val 1.56 ±0.50)
+CIFAR-10 L=64, 1/2 minus 1: rank 1.97 ±0.86, coll 0.66 ±0.79, bp 0.79 ±0.63
+Fashion-MNIST L=64, 1/2 minus 1: rank 0.82 ±0.40, coll 0.06 ±0.21, bp 0.86 ±0.31
+CIFAR-100 L=64, 1/2 minus 1: rank 3.67 ±0.26, coll 4.98 ±0.50, bp 5.18 ±0.48
+Adam L=16: 46.2, minus uniform 0.13 ±0.23
+decreasing L=16: 46.2, minus uniform 0.07 ±0.23
+increasing L=16: 46.1, minus uniform 0.02 ±0.29
+uniform L=16: 46.1, minus uniform 0.00 ±0.00
+Adam L=64: 46.1, minus uniform 0.04 ±0.30
+decreasing L=64: 46.2, minus uniform 0.06 ±0.11
+increasing L=64: 46.1, minus uniform 0.01 ±0.23
+uniform L=64: 46.1, minus uniform 0.00 ±0.00

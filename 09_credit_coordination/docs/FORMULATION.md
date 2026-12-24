@@ -472,7 +472,7 @@ measured on CIFAR-10 only. On CIFAR-100 the collaborative slope is already negat
 Already seen for turning: a pilot on digits, and Fashion-MNIST at `a = 1` (G6, collaborative, 3 seeds).
 There ϑ was 0.60, 0.68 and 0.70 rad at L = 4, 16 and 64.
 
-**Outcomes** (2026-12-24, validation split; the test split is still closed). All 580 runs finished.
+**Outcomes** (2026-12-24, written before the test split was opened). All 580 runs finished.
 
 | Question | Outcome |
 |---|---|
@@ -485,3 +485,18 @@ There ϑ was 0.60, 0.68 and 0.70 rad at L = 4, 16 and 64.
 
 One block of collaborative FF opposes the task (Fashion-MNIST, `a = 1/2`, L = 64, epoch 5, cosine −0.05), so
 "no opposing block" no longer holds without exception. Tables: `docs/experiment_design/make_confirm_tables.py`.
+
+**Test split** (2026-12-24, opened once with `evaluate_test.py`, 604 networks, no run added or removed afterwards).
+Comparison read first, collaborative minus ranking at L = 64, in points:
+
+| Network | Test | Validation |
+|---|---|---|
+| G2, CIFAR-10 | 1.79 ± 0.52 | 1.56 ± 0.54 |
+| S1, CIFAR-10, `a = 1` / `1/2` / `0` | 1.92 ± 0.52 / 0.61 ± 0.71 / 0.08 ± 1.11 | 1.68 ± 0.53 / 0.34 ± 0.89 / 0.90 ± 1.51 |
+| G6 with S2, Fashion-MNIST | 1.03 ± 0.12 | 1.01 ± 0.24 |
+| G6 with S2, CIFAR-100 | 0.81 ± 0.18 | 0.88 ± 0.30 |
+| S3 with R2, width 512 | 0.82 ± 0.42 | 1.24 ± 0.50 |
+
+On G2 aggregate BP is ahead of collaborative FF by 0.4 to 0.7 points on test, with intervals that exclude 0 at
+L = 8, 16 and 32. On validation no depth resolved this difference. The paper reports the test values.
+Tables: `docs/experiment_design/make_test_tables.py`.
