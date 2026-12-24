@@ -444,3 +444,30 @@ depth. Is that a property of coordination, or of the scaling?
 `a = 0` is read by the same rules and reported whatever it shows. If CUE ≤ 0 in some seed the slope is
 undefined and CUE itself is reported. If an LR stays at a grid edge after one extension, that family
 stops and the others continue. Diverged runs are counted and reported.
+
+## 14. Confirmation runs (2026-12-24)
+
+Written after the results of §13 were seen and before any run below. The scaling result of S1 is so far
+measured on CIFAR-10 only. On CIFAR-100 the collaborative slope is already negative at `a = 1`
+(−0.035 ± 0.006), so the picture may differ there.
+
+- **R1, scaling on other data.** S1 with `a ∈ {1, 1/2}` on Fashion-MNIST and CIFAR-100: the same three
+  rules, L ∈ {4, 16, 64}, 5 seeds, 50 epochs, one LR grid per data set and `a`. `a = 1` is run again
+  because S1 calibrates the input state, unlike G6.
+- **R2, seeds.** Width 512, seeds 3–6 at the LRs selected in S3. Pooled with seeds 0–2 this gives seven.
+- **Turning.** `scripts/measure_turning.py` on the collaborative checkpoints of S1 and R1. No training.
+- **Test accuracy.** `scripts/evaluate_test.py`, once, after all runs above are finished, for every stage
+  whose accuracy the paper reports. This replaces the list in §13. No run is added or selected afterwards.
+
+**Reading rules** (95% t intervals over seeds, epoch 50, probe 0):
+
+| Question | Confirmed if |
+|---|---|
+| R1, per data set | The collaborative slope at `a = 1/2` is below 0 and below the slope at `a = 1` on the same seeds; both intervals exclude 0. |
+| R1, overall | Confirmed on both data sets. If on one only, the paper names it. If on neither, the claim is limited to CIFAR-10. |
+| R2 | The ranking slope is below 0 and, on ranking checkpoints, local weights raise the budget more than the descent at L = 64 (interval of the log ratio above 0), over seven seeds. |
+| Turning | Predictions D4 and D5 of `THEORY_TURNING.md`, on S1. On R1 the same two are reported. |
+| Test accuracy | The paper reports test accuracy in place of validation accuracy, whatever it shows. The comparison read first is collaborative minus ranking at L = 64 on G2, S1, S2 with G6, and S3 with R2. |
+
+Already seen for turning: a pilot on digits, and Fashion-MNIST at `a = 1` (G6, collaborative, 3 seeds).
+There ϑ was 0.60, 0.68 and 0.70 rad at L = 4, 16 and 64.

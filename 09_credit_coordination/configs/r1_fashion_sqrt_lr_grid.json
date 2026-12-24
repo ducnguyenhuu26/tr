@@ -1,0 +1,53 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "fashion_mnist",
+  "data_split": "official Fashion-MNIST train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION 14 / R1 LR grid: S1 repeated on fashion_mnist, branches divided by L^0.5.",
+  "methods": [
+    "ranking_ffa",
+    "direct_ffa",
+    "aggregate_bp"
+  ],
+  "depths": [
+    4,
+    16,
+    64
+  ],
+  "seeds": [
+    0
+  ],
+  "epochs": 10,
+  "lr": 1.0,
+  "lr_grid": [
+    0.003,
+    0.01,
+    0.03,
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0,
+    100.0
+  ],
+  "diagnostic_epochs": [
+    0,
+    10
+  ],
+  "validation_epochs": [
+    0,
+    5,
+    10
+  ],
+  "diagnostic_per_class": 2,
+  "goodness_gram_pairs": 0,
+  "residual_exponent": 0.5,
+  "goodness_calibration_scope": "input"
+}

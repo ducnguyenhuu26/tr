@@ -107,3 +107,25 @@ def test_seed_configs_reuse_the_recorded_rates():
         }
         assert not set(new["seeds"]) & set(old["seeds"])
         assert all(isinstance(v, float) for v in new["lr_table"].values())
+
+
+def test_confirmation_plan_changes_only_the_data(tmp_path, monkeypatch):
+    log = []
+    monkeypatch.setattr(C.Campaign, "launch", fake_launch(1.0, log))
+    assert C.Campaign(tmp_path, tmp_path, "confirm").run(1.0)
+    assert {name for name, *_ in log} == {stage for stage, *_ in C.CONFIRM}
+    read = lambda name: json.loads((ROOT / f"configs/{name}.json").read_text())
+    free = {"dataset", "data_split", "diagnostic_per_class", "spec", "lr_table"}
+    for data in ("fashion", "cifar100"):
+        for scale in ("inv", "sqrt"):
+            for kind in ("", "_lr_grid"):
+                new, old = read(f"r1_{data}_{scale}{kind}"), read(f"s1_{scale}{kind}")
+                assert {k: v for k, v in new.items() if k not in free} == {
+                    k: v for k, v in old.items() if k not in free
+                }
+    new, old = read("r2_width_seeds"), read("s3_width")
+    skip = {"seeds", "lr_table", "spec"}
+    assert {k: v for k, v in new.items() if k not in skip} == {
+        k: v for k, v in old.items() if k not in skip
+    }
+    assert new["seeds"] == [3, 4, 5, 6] and len(new["lr_table"]) == 9

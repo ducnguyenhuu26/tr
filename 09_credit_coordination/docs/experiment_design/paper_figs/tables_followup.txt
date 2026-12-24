@@ -1,0 +1,48 @@
+kappa=1 L=4 | CUE \ms{.90}{.01} & \ms{.89}{.01} | coll weights on ranking states 0.941 | D,O ratio 0.99 & 1.03 | acc \ms{45.3}{0.9} & \ms{45.9}{0.8} & \ms{46.0}{1.0} | V/O -0.22 & -0.22
+kappa=1 L=16 | CUE \ms{.84}{.01} & \ms{.87}{.01} | coll weights on ranking states 0.923 | D,O ratio 1.01 & 1.11 | acc \ms{44.9}{1.0} & \ms{46.2}{0.9} & \ms{46.5}{0.8} | V/O -0.27 & -0.31
+kappa=1 L=64 | CUE \ms{.82}{.01} & \ms{.87}{.01} | coll weights on ranking states 0.925 | D,O ratio 1.01 & 1.14 | acc \ms{44.6}{1.1} & \ms{46.2}{0.9} & \ms{46.6}{1.0} | V/O -0.26 & -0.32
+  own-state slope rank: init 0.008 ±0.001 final -0.035 ±0.002
+  own-state slope coll: init 0.006 ±0.001 final -0.007 ±0.003
+  on rank states: slope ranking -0.035 ±0.002, collaborative -0.006 ±0.004
+  on coll states: slope ranking -0.029 ±0.020, collaborative -0.007 ±0.003
+  grid slopes by LR rank: 0.010 & 0.015 & -0.001 & -0.041 & -0.048 & -0.041 & -0.033 & -0.029 & -0.030 & -0.038
+  grid slopes by LR coll: 0.009 & 0.015 & 0.021 & 0.016 & 0.008 & 0.000 & -0.008 & -0.010 & -0.012 & -0.009
+  LR {('bp', 4): 100.0, ('bp', 16): 1.0, ('bp', 64): 10.0, ('coll', 4): 3.0, ('coll', 16): 100.0, ('coll', 64): 10.0, ('rank', 4): 10.0, ('rank', 16): 3.0, ('rank', 64): 3.0}
+kappa=1/2 L=4 | CUE \ms{.88}{.01} & \ms{.83}{.01} | coll weights on ranking states 0.908 | D,O ratio 0.98 & 1.02 | acc \ms{45.8}{1.0} & \ms{46.2}{1.4} & \ms{46.6}{1.0} | V/O -0.36 & -0.42
+kappa=1/2 L=16 | CUE \ms{.76}{.01} & \ms{.75}{.01} | coll weights on ranking states 0.805 | D,O ratio 0.94 & 1.00 | acc \ms{46.4}{0.7} & \ms{47.0}{1.2} & \ms{47.3}{1.1} | V/O -1.57 & -1.33
+kappa=1/2 L=64 | CUE \ms{.69}{.01} & \ms{.70}{.01} | coll weights on ranking states 0.746 | D,O ratio 0.92 & 1.00 | acc \ms{46.5}{0.8} & \ms{46.8}{0.5} & \ms{47.6}{1.0} | V/O -3.39 & -3.42
+  own-state slope rank: init -0.014 ±0.005 final -0.088 ±0.010
+  own-state slope coll: init -0.009 ±0.003 final -0.059 ±0.008
+  on rank states: slope ranking -0.088 ±0.010, collaborative -0.071 ±0.005
+  on coll states: slope ranking -0.132 ±0.045, collaborative -0.059 ±0.008
+  grid slopes by LR rank: -0.073 & -0.125 & -0.119 & -0.145 & -0.176 & -0.160 & -0.163 & -0.169 & -0.170 & -0.178
+  grid slopes by LR coll: -0.034 & -0.033 & -0.024 & -0.053 & -0.094 & -0.114 & -0.135 & -0.118 & -0.104 & -0.098
+  LR {('bp', 4): 10.0, ('bp', 16): 3.0, ('bp', 64): 3.0, ('coll', 4): 3.0, ('coll', 16): 0.3, ('coll', 64): 0.3, ('rank', 4): 1.0, ('rank', 16): 0.3, ('rank', 64): 0.3}
+kappa=0 L=4 | CUE \ms{.86}{.01} & \ms{.79}{.02} | coll weights on ranking states 0.904 | D,O ratio 0.98 & 1.02 | acc \ms{45.5}{1.0} & \ms{44.9}{1.3} & \ms{45.4}{0.9} | V/O -0.48 & -0.49
+kappa=0 L=16 | CUE \ms{.78}{.02} & \ms{.71}{.01} | coll weights on ranking states 0.837 | D,O ratio 0.94 & 1.01 | acc \ms{44.6}{0.9} & \ms{44.1}{0.9} & \ms{44.4}{1.4} | V/O -3.61 & -3.68
+kappa=0 L=64 | CUE \ms{.64}{.03} & \ms{.59}{.03} | coll weights on ranking states 0.723 | D,O ratio 0.82 & 0.92 | acc \ms{41.4}{1.1} & \ms{42.4}{1.7} & \ms{41.8}{1.2} | V/O -20.21 & -15.91
+  own-state slope rank: init -0.099 ±0.014 final -0.105 ±0.027
+  own-state slope coll: init -0.067 ±0.016 final -0.107 ±0.026
+  on rank states: slope ranking -0.105 ±0.027, collaborative -0.081 ±0.014
+  on coll states: slope ranking -0.605 ±0.242, collaborative -0.107 ±0.026
+  grid slopes by LR rank: -0.121 & -0.152 & -0.269 & -0.242 & -0.244 & -0.309 & -0.348 & -0.475 & -0.533 & -0.540
+  grid slopes by LR coll: -0.132 & -0.151 & -0.206 & -0.181 & -0.159 & -0.151 & -0.211 & -0.222 & -0.256 & -0.392
+  LR {('bp', 4): 0.3, ('bp', 16): 0.1, ('bp', 64): 0.01, ('coll', 4): 0.3, ('coll', 16): 0.3, ('coll', 64): 0.3, ('rank', 4): 0.1, ('rank', 16): 3.0, ('rank', 64): 0.3}
+fashion 7 L=4 | CUE \ms{.87}{.01} & \ms{.86}{.03} | coll weights on ranking states 0.906 | D,O ratio 1.03 & 1.08 | acc \ms{86.5}{0.9} & \ms{86.9}{0.6} | V/O -0.42 & -0.69
+fashion 7 L=16 | CUE \ms{.70}{.07} & \ms{.82}{.04} | coll weights on ranking states 0.847 | D,O ratio 1.09 & 1.33 | acc \ms{85.9}{1.0} & \ms{86.8}{0.8} | V/O -0.39 & -1.12
+fashion 7 L=64 | CUE \ms{.63}{.09} & \ms{.82}{.04} | coll weights on ranking states 0.840 | D,O ratio 1.09 & 1.46 | acc \ms{86.0}{1.0} & \ms{87.0}{0.8} | V/O 0.05 & -1.39
+  on ranking states: slope ranking -0.117 ±0.055, collaborative -0.027 ±0.008
+  own-state slope -0.117 ±0.055, -0.018 ±0.009
+  LR {('coll', 4): 1.0, ('coll', 16): 1.0, ('coll', 64): 10.0, ('rank', 4): 1.0, ('rank', 16): 3.0, ('rank', 64): 30.0}
+cifar100 7 L=4 | CUE \ms{.84}{.01} & \ms{.81}{.02} | coll weights on ranking states 0.885 | D,O ratio 1.03 & 1.08 | acc \ms{10.8}{0.5} & \ms{11.1}{0.5} | V/O -0.41 & -0.63
+cifar100 7 L=16 | CUE \ms{.76}{.03} & \ms{.75}{.03} | coll weights on ranking states 0.835 | D,O ratio 1.03 & 1.14 | acc \ms{9.8}{0.6} & \ms{10.5}{0.6} | V/O -1.10 & -1.08
+cifar100 7 L=64 | CUE \ms{.72}{.03} & \ms{.74}{.03} | coll weights on ranking states 0.817 | D,O ratio 1.03 & 1.17 | acc \ms{9.4}{0.5} & \ms{10.3}{0.7} | V/O -1.58 & -1.34
+  on ranking states: slope ranking -0.055 ±0.012, collaborative -0.029 ±0.005
+  own-state slope -0.055 ±0.012, -0.035 ±0.006
+  LR {('coll', 4): 10.0, ('coll', 16): 10.0, ('coll', 64): 10.0, ('rank', 4): 30.0, ('rank', 16): 1.0, ('rank', 64): 3.0}
+width 512 L=4 | CUE \ms{.89}{.01} & \ms{.89}{.02} | coll weights on ranking states 0.937 | D,O ratio 0.96 & 1.02 | acc \ms{51.7}{0.9} & \ms{52.0}{1.3} & \ms{52.4}{0.8} | V/O -0.27 & -0.22
+width 512 L=16 | CUE \ms{.83}{.01} & \ms{.88}{.01} | coll weights on ranking states 0.903 | D,O ratio 0.91 & 0.99 | acc \ms{52.5}{1.4} & \ms{52.8}{1.0} & \ms{53.2}{0.5} | V/O -0.86 & -0.42
+width 512 L=64 | CUE \ms{.80}{.01} & \ms{.88}{.01} | coll weights on ranking states 0.893 | D,O ratio 0.93 & 1.04 | acc \ms{52.2}{1.7} & \ms{53.4}{1.7} & \ms{53.4}{0.9} | V/O -0.97 & -0.54
+  on ranking states: slope ranking -0.038 ±0.005, collaborative -0.017 ±0.005
+  own-state slope -0.038 ±0.005, -0.006 ±0.006
+  LR {('bp', 4): 1.0, ('bp', 16): 300.0, ('bp', 64): 300.0, ('coll', 4): 1.0, ('coll', 16): 0.3, ('coll', 64): 1.0, ('rank', 4): 1.0, ('rank', 16): 3.0, ('rank', 64): 30.0}

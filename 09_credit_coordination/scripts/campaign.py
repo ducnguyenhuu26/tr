@@ -4,7 +4,8 @@
   python scripts/campaign.py status --root ROOT
   python scripts/campaign.py run    --root ROOT --data DATA --max-hours 5
 
-Add ``--plan followup`` (and a new ROOT) for the follow-up study of FORMULATION 13.
+Add ``--plan followup`` (and a new ROOT) for the follow-up study of FORMULATION 13,
+``--plan confirm`` (and another new ROOT) for the runs of FORMULATION 14.
 
 ``run`` continues from wherever the previous session stopped. It selects learning
 rates from the finished grids, extends a grid once when the best value sits on its
@@ -74,7 +75,17 @@ FOLLOWUP = [
     ("s3grid_width", "s3_width_lr_grid", None),
     ("s3_width", "s3_width", "s3grid_width"),
 ]
-PLANS = {"main": STAGES, "followup": FOLLOWUP}
+# Confirmation of the scaling result on other data, and more seeds (FORMULATION 14).
+CONFIRM = []
+for _data in ("fashion", "cifar100"):
+    for _scale in ("sqrt", "inv"):
+        _name = f"{_data}_{_scale}"
+        CONFIRM += [
+            (f"r1grid_{_name}", f"r1_{_name}_lr_grid", None),
+            (f"r1_{_name}", f"r1_{_name}", f"r1grid_{_name}"),
+        ]
+CONFIRM.append(("r2_width", "r2_width_seeds", FIXED))
+PLANS = {"main": STAGES, "followup": FOLLOWUP, "confirm": CONFIRM}
 MAX_ATTEMPTS = 2
 MPS_DIR = "/tmp/ff-mps"
 
@@ -149,7 +160,7 @@ def boot_time():
 def epoch_seconds(root):
     """Mean seconds per epoch by depth, from the MLP runs finished so far."""
     samples = {}
-    for path in Path(root).glob("[gs][1-46]*/**/training.csv"):
+    for path in Path(root).glob("[grs][1-46]*/**/training.csv"):
         meta = read_json(path.parent / "config_resolved.json", {}) or {}
         if meta.get("architecture") or "depth" not in meta:
             continue
