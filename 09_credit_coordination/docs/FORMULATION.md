@@ -471,3 +471,17 @@ measured on CIFAR-10 only. On CIFAR-100 the collaborative slope is already negat
 
 Already seen for turning: a pilot on digits, and Fashion-MNIST at `a = 1` (G6, collaborative, 3 seeds).
 There ϑ was 0.60, 0.68 and 0.70 rad at L = 4, 16 and 64.
+
+**Outcomes** (2026-12-24, validation split; the test split is still closed). All 580 runs finished.
+
+| Question | Outcome |
+|---|---|
+| R1, Fashion-MNIST | Confirmed. Slope −0.103 ± 0.013 at `a = 1/2`; paired difference −0.083 ± 0.022. |
+| R1, CIFAR-100 | Confirmed. Slope −0.065 ± 0.017; paired difference −0.030 ± 0.019. |
+| R1, overall | Confirmed on both data sets. |
+| R2 | Confirmed. Ranking slope −0.040 ± 0.011; log ratio at L = 64 0.104 ± 0.025. |
+| Turning, D4 | Holds on S1. On R1 the growth at `a = 1/2` is not resolved on Fashion-MNIST. |
+| Turning, D5 | Fails on S1 at `a = 0`, L = 64, and on CIFAR-100 at `a = 1`. |
+
+One block of collaborative FF opposes the task (Fashion-MNIST, `a = 1/2`, L = 64, epoch 5, cosine −0.05), so
+"no opposing block" no longer holds without exception. Tables: `docs/experiment_design/make_confirm_tables.py`.

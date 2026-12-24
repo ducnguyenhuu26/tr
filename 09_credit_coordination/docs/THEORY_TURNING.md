@@ -241,8 +241,13 @@ Trong paper không gọi các dự đoán này là đăng ký trước. Quy tắ
 | D1 | số mũ của 1 − CUE lúc khởi tạo: −.74 (a = 1), +.11 (a = 1/2), +.23 (a = 0) | đúng |
 | D2 | CUE giảm từ L = 4 đến 64: .017 ± .006, .124 ± .016, .203 ± .046 | đúng |
 | D3 | Spearman qua 9 ô: −.96 | đúng |
-| D4, D5 | cần checkpoint trên Drive | chưa chấm |
+| D4 | S1: ϑ từ L = 16 đến 64 đổi .014 ± .042 (a = 1), .111 ± .062 (a = 1/2), .893 ± .206 (a = 0) | **đúng** |
+| D5 | Đúng ở 8/9 ô; ở a = 0, L = 64 tail credit thấp hơn: −.056 ± .077 | **sai** |
 
 Quy tắc chính của FORMULATION 13: độ dốc log CUE theo log L ở a = 1/2 là −.059 ± .008, thấp hơn a = 1 (−.007 ± .003)
 một lượng .052 ± .009. Kết luận theo quy tắc: phối hợp bị độ sâu giới hạn khi không chia nhánh cho L.
 Cố định LR (lưới, 1 seed, epoch 10), độ dốc ở a = 1/2 âm và thấp hơn a = 1 ở cả 10 LR.
+
+D4 và D5 đo sau khi luật ở FORMULATION 14 đã push (commit 177a68f). Trên R1: D4 giữ ở a = 1 (Fashion-MNIST
+.026 ± .057, CIFAR-100 .041 ± .031); ở a = 1/2 ϑ tăng .125 ± .157 và .098 ± .021, nên trên Fashion-MNIST chưa rõ.
+D5 sai trên CIFAR-100 ở a = 1 (chênh từ −.001 đến −.005). Số đầy đủ: `paper_figs/tables_confirm.txt`.
