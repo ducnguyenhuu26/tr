@@ -1,0 +1,72 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "fashion_mnist",
+  "data_split": "official Fashion-MNIST train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION 16 / R4: r1_fashion_inv at L = 64 with shared pair weights in the first or the last eighth of the blocks. Every rule uses the same rates, those selected at L = 64 for ranking and for collaborative FF. No new selection.",
+  "methods": [
+    "ranking_ffa",
+    "shared_first_ffa",
+    "shared_last_ffa",
+    "direct_ffa"
+  ],
+  "depths": [
+    64
+  ],
+  "seeds": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "epochs": 50,
+  "lr": 10.0,
+  "diagnostic_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "validation_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ],
+  "residual_exponent": 1.0,
+  "goodness_calibration_scope": "input",
+  "lr_grid": [
+    10.0
+  ]
+}

@@ -570,3 +570,49 @@ Reported whatever it shows. The conclusion on a family is called sensitive to th
 changes between the two sizes.
 
 Tables: `docs/experiment_design/make_deep_tables.py`, written before the runs.
+
+## 16. Shared weights in part of the network (2026-12-26)
+
+Written after the results of §7, §13 and §14, the test split, and 338 of the 360 runs of §15 were seen, and before
+any run below. The test split is not opened again. Accuracy here is validation accuracy, and the paper says so.
+
+**Why.** The paper locates the loss of ranking FF near the input but never acts on it. If that location matters, then
+giving shared pair weights to the first blocks alone should recover most of what shared weights in every block achieve,
+and giving them to the same number of last blocks should not.
+
+**What was already seen.** At the final ranking checkpoints of §15 (L = 64, `a = 1`, ten seeds) we recomputed CUE with
+shared weights in one eighth of the blocks. No network was trained this way.
+
+| Data | ranking | first 8 | last 8 | all |
+|---|---|---|---|---|
+| CIFAR-10 | 0.827 | 0.901 | 0.827 | 0.919 |
+| CIFAR-100 | 0.730 | 0.806 | 0.731 | 0.825 |
+| Fashion-MNIST (four seeds) | 0.641 | 0.815 | 0.641 | 0.848 |
+
+This concerns utilization at a fixed state. It does not show that training this way improves accuracy, which is the
+question here. CUE did not order networks at different states by accuracy (§13), so a negative answer is possible.
+
+**Rules.** `shared_first_ffa` and `shared_last_ffa` use q(m̄) in the first or last L/8 blocks and q(m_j) in all others.
+No block receives a derivative of a later score. They lie between ranking FF (no shared block) and collaborative FF
+(all blocks). The choice of one eighth comes from the block analysis in the paper and is not tuned.
+
+**Runs (R4).** L = 64, `a = 1`, width 128, 50 epochs, the four rules, new seeds 10–19. Every rule is trained at the
+same rates, namely those selected earlier at L = 64 for ranking and for collaborative FF: 3 and 10 on both CIFAR data sets, and
+10 on Fashion-MNIST, where the two agree. There is no selection, 200 runs in total.
+
+**Reading rules.** Validation accuracy at epoch 50, averaged over the rates within each seed, paired by seed, 95% t
+intervals. Let G, F and E be the gain over ranking FF of all blocks shared, the first eight and the last eight.
+
+| Rule | Holds on a data set if the interval of |
+|---|---|
+| **P1.** The first eighth recovers more than half of the gain. | F − G/2 lies above 0 |
+| **P2.** Position matters, not only the number of blocks. | F − E lies above 0 |
+| **P3.** The last eighth recovers less than half of the gain. | G/2 − E lies above 0 |
+
+- The rules are applied only where the interval of G lies above 0. Otherwise there is no gain to recover, and that is reported.
+- A seed counts only if all its runs finished. With fewer than eight complete seeds a data set is undecided.
+- The paper says that the location of the loss predicts where shared weights help only for data sets on which P1, P2
+  and P3 all hold. If they fail, it reports that recovering utilization in this way did not recover accuracy.
+- Each rate alone and the CUE of the trained networks are reported beside this without a rule.
+
+Tables: `docs/experiment_design/make_placement_tables.py`, written before the runs.

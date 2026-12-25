@@ -7,7 +7,7 @@ import torch
 from itertools import product
 from torch.utils.data import DataLoader, TensorDataset, Subset, Dataset
 from .models import TheoryResidualMLP
-from .objectives import local_kind_for, pair_loss, training_losses
+from .objectives import PLACED_METHODS, local_kind_for, pair_loss, training_losses
 from .diagnostics import (
     aggregate_diagnostics,
     cross_rule_diagnostics,
@@ -67,6 +67,7 @@ def load_config(p):
         "ranking_ffa",
         "threshold_ffa",
         "direct_ffa",
+        *PLACED_METHODS,
         "aggregate_bp",
         "ce_bp",
         "vanilla_ffa_native",
