@@ -571,6 +571,17 @@ changes between the two sizes.
 
 Tables: `docs/experiment_design/make_deep_tables.py`, written before the runs.
 
+**Outcome (2026-12-26, all 360 runs finished).** Slopes of collaborative FF over L = 64, 128, 256, ten seeds.
+
+| Data | `a` = 1 | reading | `a` = 1/2 | reading | P2 |
+|---|---|---|---|---|---|
+| CIFAR-10 | +0.002 ± 0.001 | levels off | −0.012 ± 0.016 | levels off, sensitive to the probe | does not hold |
+| Fashion-MNIST | −0.000 ± 0.006 | levels off | −0.039 ± 0.036 | keeps declining | holds |
+| CIFAR-100 | −0.003 ± 0.003 | levels off | −0.004 ± 0.013 | levels off | does not hold |
+
+P1 holds on every data set and on every probe set. On CIFAR-10 the new probe sets read "keeps declining" at `a = 1/2`, and
+P2 holds there.
+
 ## 16. Shared weights in part of the network (2026-12-26)
 
 Written after the results of §7, §13 and §14, the test split, and 338 of the 360 runs of §15 were seen, and before
@@ -614,5 +625,50 @@ intervals. Let G, F and E be the gain over ranking FF of all blocks shared, the 
 - The paper says that the location of the loss predicts where shared weights help only for data sets on which P1, P2
   and P3 all hold. If they fail, it reports that recovering utilization in this way did not recover accuracy.
 - Each rate alone and the CUE of the trained networks are reported beside this without a rule.
+
+Tables: `docs/experiment_design/make_placement_tables.py`, written before the runs.
+
+## 17. Aligned updates, and width 512 (2026-12-26)
+
+Written after §15 was complete and before any run of §16 or of this section. Validation accuracy only.
+
+**Question.** CUE compares the update of a block with the task gradient at the same length. Does closing that gap during
+training improve accuracy? The comparison with aggregate BP does not answer this, because BP also changes the length of
+every update.
+
+**Rules.** At each minibatch let d_j be the collaborative gradient and b_j the task gradient of block j. `aligned_ffa`
+updates with ‖d_j‖ b_j/‖b_j‖ in every block. This is the update that defines Ω, so CUE is one on the minibatch while
+Ω keeps its value at that state. `aligned_first_ffa` and `aligned_last_ffa` do this in the first or the last L/8 blocks and
+use d_j elsewhere. These rules need backpropagation. They are probes of the measure, not proposals for local learning.
+
+**What was already seen.** CUE at the final collaborative checkpoints of §15 (L = 64, ten seeds) if the blocks in question were aligned:
+
+| Data | `a` | collaborative | first 8 | last 8 |
+|---|---|---|---|---|
+| CIFAR-10 | 1 | 0.864 | 0.912 | 0.865 |
+| Fashion-MNIST | 1 | 0.808 | 0.890 | 0.808 |
+| CIFAR-100 | 1 | 0.749 | 0.858 | 0.749 |
+| CIFAR-10 | 1/2 | 0.702 | 0.851 | 0.702 |
+| Fashion-MNIST | 1/2 | 0.602 | 0.869 | 0.602 |
+| CIFAR-100 | 1/2 | 0.648 | 0.863 | 0.648 |
+
+We also know that BP at its own rate exceeds collaborative FF at L = 64 on CIFAR-100 and, at `a = 1/2`, on all three data sets.
+
+**Runs (R5).** L = 64, width 128, 50 epochs, `a ∈ {1/2, 1}`, three data sets, collaborative FF and the three aligned rules,
+seeds 10–19, 240 runs. The rate is the one selected at L = 64 for collaborative FF: 0.3 at `a = 1/2` and 10 at `a = 1`. This favors
+collaborative FF. There is no selection.
+
+**Reading rules.** Validation accuracy at epoch 50, paired by seed, 95% t intervals, per data set and `a`.
+
+- **U1.** Aligning every block improves on collaborative FF: the interval of the difference lies above 0. The paper then says that
+  utilization at a fixed update length matters for accuracy in that setting. Otherwise it says that it did not.
+- **U2.** Position matters: the first eight blocks aligned minus the last eight has an interval above 0. Applied only where U1 holds.
+- With fewer than eight complete seeds the setting is undecided. The share of the gain that the first eight blocks recover is reported
+  without a rule. All six settings are reported.
+
+**Width (R4 at width 512).** The four rules of §16 on CIFAR-10 at width 512, L = 64, `a = 1`, seeds 10–19, at the two rates selected in §13 for
+L = 64 (1 for collaborative and 30 for ranking FF), 80 runs. P1–P3 of §16 are applied without change. This checks whether §16 depends on the width.
+
+**Order.** §16 first, then R5 at `a = 1/2`, R5 at `a = 1`, and width 512. A stage that did not finish is reported as such.
 
 Tables: `docs/experiment_design/make_placement_tables.py`, written before the runs.

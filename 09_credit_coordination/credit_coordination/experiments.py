@@ -7,7 +7,14 @@ import torch
 from itertools import product
 from torch.utils.data import DataLoader, TensorDataset, Subset, Dataset
 from .models import TheoryResidualMLP
-from .objectives import PLACED_METHODS, local_kind_for, pair_loss, training_losses
+from .objectives import (
+    ALIGNED_METHODS,
+    PLACED_METHODS,
+    align_updates,
+    local_kind_for,
+    pair_loss,
+    training_losses,
+)
 from .diagnostics import (
     aggregate_diagnostics,
     cross_rule_diagnostics,
@@ -68,6 +75,7 @@ def load_config(p):
         "threshold_ffa",
         "direct_ffa",
         *PLACED_METHODS,
+        *ALIGNED_METHODS,
         "aggregate_bp",
         "ce_bp",
         "vanilla_ffa_native",
@@ -1552,6 +1560,20 @@ def execute_job(job, base_config, data_root, out, device, max_hours=None, resume
                 )
                 optim.zero_grad(set_to_none=True)
                 objective.backward()
+                if job["method"] in ALIGNED_METHODS:
+                    weights = [block.weight for block in model.blocks]
+                    task, _ = training_losses(
+                        *model.stacked_goodness(x, y, neg, local=False),
+                        "aggregate_bp",
+                        threshold,
+                    )
+                    turned = align_updates(
+                        [w.grad for w in weights],
+                        torch.autograd.grad(task, weights),
+                        job["method"],
+                    )
+                    for w, g in zip(weights, turned):
+                        w.grad = g
                 optim.step()
                 losses.append(loss)
                 step += 1

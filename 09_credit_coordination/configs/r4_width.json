@@ -1,0 +1,67 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "width": 512,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 512.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION 17 / R4 at width 512: s3_width at L = 64 with shared pair weights in the first or the last eighth of the blocks, at the rates selected there at L = 64 for ranking and for collaborative FF.",
+  "methods": [
+    "ranking_ffa",
+    "shared_first_ffa",
+    "shared_last_ffa",
+    "direct_ffa"
+  ],
+  "depths": [
+    64
+  ],
+  "seeds": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "epochs": 50,
+  "lr": 1.0,
+  "diagnostic_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "validation_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [],
+  "lr_grid": [
+    1.0,
+    30.0
+  ]
+}

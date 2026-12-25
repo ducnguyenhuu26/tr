@@ -1,0 +1,69 @@
+{
+  "protocol": "theory_aligned",
+  "dataset": "cifar10",
+  "data_split": "official CIFAR-10 train stratified 90/10; official test reserved",
+  "width": 128,
+  "batch_size": 128,
+  "norm_placement": "post_linear",
+  "label_embedding_norm": 1.0,
+  "initial_goodness_target": 128.0,
+  "threshold": 2.0,
+  "diagnostic_balance_tolerance": 1e-07,
+  "spec": "FORMULATION 17 / R5: s1_inv at L = 64. Collaborative FF, and the same update norms with the task gradient direction in every block, the first or the last eighth. The rate is the one selected at L = 64 for collaborative FF.",
+  "methods": [
+    "direct_ffa",
+    "aligned_ffa",
+    "aligned_first_ffa",
+    "aligned_last_ffa"
+  ],
+  "depths": [
+    64
+  ],
+  "seeds": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "epochs": 50,
+  "lr": 10.0,
+  "diagnostic_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "validation_epochs": [
+    0,
+    1,
+    2,
+    5,
+    10,
+    20,
+    30,
+    40,
+    50
+  ],
+  "diagnostic_per_class": 10,
+  "goodness_gram_pairs": 0,
+  "cross_rule_diagnostics": true,
+  "transport_examples": 8,
+  "transport_epochs": [
+    0,
+    10,
+    50
+  ],
+  "residual_exponent": 1.0,
+  "goodness_calibration_scope": "input"
+}

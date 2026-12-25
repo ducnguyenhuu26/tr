@@ -1,6 +1,6 @@
-"""Apply the reading rules of FORMULATION 16 to the R4 runs.
+"""Apply the reading rules of FORMULATION 16 and 17 to the R4 and R5 runs.
 
-Usage: python docs/experiment_design/make_placement_tables.py results/place
+Usage: python docs/experiment_design/make_placement_tables.py results/night
 """
 
 import json
@@ -12,11 +12,21 @@ import pandas as pd
 from scipy import stats
 
 DATA = {"cifar10": "CIFAR-10", "cifar100": "CIFAR-100", "fashion": "Fashion-MNIST"}
+STAGES = {f"r4_{d}": f"R4, {title}" for d, title in DATA.items()}
+STAGES["r4_width"] = "R4, CIFAR-10 at width 512"
+for _scale, _name in (("sqrt", "1/2"), ("inv", "1")):
+    STAGES |= {f"r5_{d}_{_scale}": f"R5, {t}, a = {_name}" for d, t in DATA.items()}
 RULES = {
     "ranking_ffa": "ranking",
     "shared_first_ffa": "shared, first 8",
     "shared_last_ffa": "shared, last 8",
     "direct_ffa": "shared, all",
+}
+ALIGNED = {
+    "direct_ffa": "collaborative",
+    "aligned_first_ffa": "aligned, first 8",
+    "aligned_last_ffa": "aligned, last 8",
+    "aligned_ffa": "aligned, all",
 }
 MIN_SEEDS = 8
 
@@ -34,15 +44,20 @@ def utilization(layer, method):
     depth = len(layer)
     own_dot, own_norm = layer.dot_pg.to_numpy(), layer.g_norm.to_numpy()
     shared_dot = own_dot - layer.mismatch_increment.to_numpy()
-    shared = np.zeros(depth, bool)
-    if method == "shared_first_ffa":
-        shared[: depth // 8] = True
-    elif method == "shared_last_ffa":
-        shared[-(depth // 8) :] = True
+    chosen = np.zeros(depth, bool)
+    if "_first_" in method:
+        chosen[: depth // 8] = True
+    elif "_last_" in method:
+        chosen[-(depth // 8) :] = True
+    elif method == "aligned_ffa":
+        chosen[:] = True
+    if method.startswith("aligned"):  # same length, cosine one
+        size = depth * layer.b_norm.to_numpy() * own_norm
+        return np.where(chosen, size, own_dot).sum() / size.sum()
     # The log of a placed rule holds the ranking gradient in every block. The log of
     # collaborative FF already holds the shared gradient.
-    dot = np.where(shared, shared_dot, own_dot)
-    norm = np.where(shared, layer.d_norm.to_numpy(), own_norm)
+    dot = np.where(chosen, shared_dot, own_dot)
+    norm = np.where(chosen, layer.d_norm.to_numpy(), own_norm)
     return dot.sum() / (depth * (layer.b_norm.to_numpy() * norm).sum())
 
 
@@ -65,11 +80,11 @@ def load_stage(root, stage):
     return pd.DataFrame(rows, columns=["method", "lr", "seed", "acc", "cue"]), lost
 
 
-def per_seed(frame, column, rates):
+def per_seed(frame, column, rates, rules=RULES):
     """Seeds in rows, rules in columns, averaged over the rates. Complete seeds only."""
     wide = frame.pivot(index="seed", columns=["method", "lr"], values=column)
-    wide = wide.reindex(columns=pd.MultiIndex.from_product([RULES, rates])).dropna()
-    return wide.T.groupby(level=0).mean().T[list(RULES)]
+    wide = wide.reindex(columns=pd.MultiIndex.from_product([rules, rates])).dropna()
+    return wide.T.groupby(level=0).mean().T[list(rules)]
 
 
 def reading(acc):
@@ -96,9 +111,28 @@ def reading(acc):
     return bounds, verdict
 
 
+def reading_aligned(acc):
+    """U1 and U2 of FORMULATION 17 for one data set and scaling."""
+    base = acc["direct_ffa"]
+    tests = {
+        "U1": acc["aligned_ffa"] - base,
+        "U2": acc["aligned_first_ffa"] - acc["aligned_last_ffa"],
+    }
+    bounds = {name: interval(v) for name, v in tests.items()}
+    if len(acc) < MIN_SEEDS:
+        return bounds, dict.fromkeys(tests, "undecided (too few complete seeds)")
+    verdict = {
+        name: "holds" if m - h > 0 else "does not hold" for name, (m, h) in bounds.items()
+    }
+    if verdict["U1"] != "holds":
+        verdict["U2"] = "not testable (no gain to place)"
+    return bounds, verdict
+
+
 def main(root):
-    for data, title in DATA.items():
-        stage = f"r4_{data}"
+    for stage, title in STAGES.items():
+        rules, read = (RULES, reading) if stage[1] == "4" else (ALIGNED, reading_aligned)
+        base = next(iter(rules))
         if not (root / stage / "runs").is_dir():
             print(f"missing stage {stage}")
             continue
@@ -111,18 +145,18 @@ def main(root):
         if frame.empty:
             continue
         for chosen in [rates] + ([[r] for r in rates] if len(rates) > 1 else []):
-            acc = per_seed(frame, "acc", chosen)
-            cue = per_seed(frame, "cue", chosen)
+            acc = per_seed(frame, "acc", chosen, rules)
+            cue = per_seed(frame, "cue", chosen, rules)
             print(f"\nrates {chosen}, {len(acc)} complete seeds")
-            print("| Rule | validation accuracy | gain over ranking | CUE |")
+            print(f"| Rule | validation accuracy | gain over {rules[base]} | CUE |")
             print("|---|---|---|---|")
-            for rule, label in RULES.items():
-                gain, half = interval(acc[rule] - acc["ranking_ffa"])
+            for rule, label in rules.items():
+                gain, half = interval(acc[rule] - acc[base])
                 print(
                     f"| {label} | {acc[rule].mean():.2f} | {gain:+.2f} ± {half:.2f} "
                     f"| {cue[rule].mean():.3f} |"
                 )
-            bounds, verdict = reading(acc)
+            bounds, verdict = read(acc)
             if chosen == rates:
                 for name, (mean, half) in bounds.items():
                     print(f"{name}: {mean:+.2f} ± {half:.2f}, {verdict[name]}")

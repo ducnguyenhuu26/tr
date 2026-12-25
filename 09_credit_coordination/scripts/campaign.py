@@ -8,7 +8,7 @@ Add ``--plan followup`` (and a new ROOT) for the follow-up study of FORMULATION 
 ``--plan confirm`` (and another new ROOT) for the runs of FORMULATION 14, and
 ``--plan deep`` (and another new ROOT) for the larger depths of FORMULATION 15, and
 ``--plan place`` (and another new ROOT) for the placement of shared weights of
-FORMULATION 16.
+FORMULATION 16. ``--plan night`` holds the place plan and the runs of FORMULATION 17.
 
 ``run`` continues from wherever the previous session stopped. It selects learning
 rates from the finished grids, extends a grid once when the best value sits on its
@@ -96,12 +96,20 @@ DEEP = [
 ]
 # Shared pair weights in the first or the last eighth of the blocks (FORMULATION 16).
 PLACE = [(f"r4_{_data}", f"r4_{_data}", FIXED) for _data in ("cifar10", "cifar100", "fashion")]
+# The same, at width 512, and updates turned to the task gradient (FORMULATION 17).
+WIDE = [("r4_width", "r4_width", FIXED)]
+ALIGN = [
+    (f"r5_{_data}_{_scale}", f"r5_{_data}_{_scale}", FIXED)
+    for _scale in ("sqrt", "inv")
+    for _data in ("cifar100", "cifar10", "fashion")
+]
 PLANS = {
     "main": STAGES,
     "followup": FOLLOWUP,
     "confirm": CONFIRM,
     "deep": DEEP,
     "place": PLACE,
+    "night": PLACE + ALIGN + WIDE,
 }
 MAX_ATTEMPTS = 2
 MPS_DIR = "/tmp/ff-mps"
@@ -529,7 +537,7 @@ class Campaign:
                     else self.resolve_learning_rates(config, grid)
                 )
                 # One seed of these plans is too few jobs to fill a GPU.
-                by_seed = self.plan not in ("deep", "place")
+                by_seed = self.plan not in ("deep", "place", "night")
                 if not self.execute(path, out, deadline, by_seed=by_seed):
                     return self.pause(stage)
             print(f"[{stage}] complete", flush=True)

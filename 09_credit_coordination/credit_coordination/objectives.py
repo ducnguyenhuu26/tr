@@ -12,6 +12,8 @@ def pair_loss(margins: torch.Tensor) -> torch.Tensor:
 
 def local_kind_for(method: str) -> str:
     """Diagnostic local objective that matches a training method."""
+    if method in ALIGNED_METHODS:
+        return "direct"
     return {"threshold_ffa": "threshold", "direct_ffa": "direct"}.get(method, "ranking")
 
 
@@ -30,6 +32,9 @@ def direct_credit_loss(local_margins) -> torch.Tensor:
 
 
 PLACED_METHODS = ("shared_first_ffa", "shared_last_ffa")
+# Collaborative FF whose update is turned to the task gradient, at the same length, in
+# every block or in an eighth of them (FORMULATION 17). A probe, not a local rule.
+ALIGNED_METHODS = ("aligned_ffa", "aligned_first_ffa", "aligned_last_ffa")
 
 
 def shared_blocks(method: str, depth: int) -> slice:
@@ -37,7 +42,22 @@ def shared_blocks(method: str, depth: int) -> slice:
     if depth % 8 or depth < 16:
         raise ValueError(f"{method} needs a depth of 16 or more, divisible by 8")
     count = depth // 8
-    return slice(0, count) if method == "shared_first_ffa" else slice(-count, None)
+    return slice(0, count) if "_first_" in method else slice(-count, None)
+
+
+def align_updates(gradients, task_gradients, method: str):
+    """Turn chosen block updates to the task gradient and keep every update norm."""
+    chosen = slice(None)
+    if method != "aligned_ffa":
+        chosen = shared_blocks(method, len(gradients))
+    own = torch.stack(list(gradients[chosen]))
+    task = torch.stack(list(task_gradients[chosen]))
+    own_norm = torch.linalg.vector_norm(own, dim=(1, 2), keepdim=True)
+    task_norm = torch.linalg.vector_norm(task, dim=(1, 2), keepdim=True)
+    turned = task * (own_norm / task_norm.clamp_min(torch.finfo(task.dtype).tiny))
+    result = list(gradients)
+    result[chosen] = list(torch.where(task_norm > 0, turned, own))
+    return result
 
 
 def training_losses(good_pos, good_neg, method: str, threshold: float):
@@ -65,7 +85,7 @@ def training_losses(good_pos, good_neg, method: str, threshold: float):
         ranking = (2.0 / batch) * (local * F.softplus(-margins / 2)).sum()
         shared = (pair_residual(margins.mean(0)) * margins[chosen]).sum()
         return ranking + shared, task.detach()
-    if method == "direct_ffa":  # forward-only direct credit, see direct_credit_loss
+    if method == "direct_ffa" or method in ALIGNED_METHODS:  # forward-only direct credit, see direct_credit_loss
         return depth * task, task.detach()
     if method == "aggregate_bp":
         return task, task.detach()
